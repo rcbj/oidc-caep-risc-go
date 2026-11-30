@@ -29,6 +29,7 @@ func mustCreate(t *testing.T, cfg map[string]any) *RelyingParty {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(rp.Close)
 	return rp
 }
 

@@ -79,6 +79,22 @@ type transmitter struct {
 	nonce     string
 	proofs    int
 	nonceAsks int
+	// subjects advertises Add Subject and Remove Subject. extraBearer, when
+	// set, is accepted beside "Bearer app-token". Both stay off unless a test
+	// turns them on. patchStatus 0 is a successful PATCH. pollStatus other
+	// than 0 or 200 fails the poll. blankIssuer publishes an empty issuer.
+	subjects     bool
+	extraBearer  string
+	patchStatus  int
+	pollStatus   int
+	blankIssuer  bool
+	patches      int
+	subjectCalls []subjectCall
+}
+
+type subjectCall struct {
+	path string
+	body map[string]any
 }
 
 func startTransmitter(t *testing.T) *transmitter {
@@ -124,18 +140,36 @@ func (tx *transmitter) serve(w http.ResponseWriter, r *http.Request) {
 		tx.mu.Lock()
 		tx.proofs++
 		tx.mu.Unlock()
-	} else if auth != "Bearer app-token" && !open {
-		writeJSON(w, 401, map[string]any{"error": "invalid_token"})
-		return
+	} else if !open {
+		tx.mu.Lock()
+		extra := tx.extraBearer
+		tx.mu.Unlock()
+		if auth != "Bearer app-token" && (extra == "" || auth != extra) {
+			writeJSON(w, 401, map[string]any{"error": "invalid_token"})
+			return
+		}
 	}
 	if path == "/.well-known/ssf-configuration" {
-		writeJSON(w, 200, map[string]any{
-			"issuer":                     tx.url,
+		tx.mu.Lock()
+		subjects := tx.subjects
+		blank := tx.blankIssuer
+		tx.mu.Unlock()
+		issuer := tx.url
+		if blank {
+			issuer = ""
+		}
+		doc := map[string]any{
+			"issuer":                     issuer,
 			"jwks_uri":                   tx.url + "/jwks",
 			"configuration_endpoint":     tx.url + "/ssf/stream",
 			"verification_endpoint":      tx.url + "/ssf/verify",
 			"delivery_methods_supported": []string{pollMethod},
-		})
+		}
+		if subjects {
+			doc["add_subject_endpoint"] = tx.url + "/ssf/subjects/add"
+			doc["remove_subject_endpoint"] = tx.url + "/ssf/subjects/remove"
+		}
+		writeJSON(w, 200, doc)
 		return
 	}
 	if path == "/jwks" {
@@ -173,6 +207,49 @@ func (tx *transmitter) serve(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 201, stream)
 		return
 	}
+	if path == "/ssf/stream" && r.Method == http.MethodPatch {
+		var doc map[string]any
+		_ = json.Unmarshal(body, &doc)
+		tx.mu.Lock()
+		tx.patches++
+		status := tx.patchStatus
+		if status == 0 {
+			status = 200
+		}
+		var updated map[string]any
+		if status == 200 {
+			id := fmt.Sprint(doc["stream_id"])
+			for i, stream := range tx.streams {
+				if fmt.Sprint(stream["stream_id"]) == id {
+					stream["events_requested"] = doc["events_requested"]
+					stream["events_delivered"] = doc["events_requested"]
+					tx.streams[i] = stream
+					updated = stream
+					break
+				}
+			}
+			if updated == nil {
+				updated = doc
+			}
+		}
+		tx.mu.Unlock()
+		if status != 200 {
+			writeJSON(w, status, map[string]any{"error": "patch_refused"})
+			return
+		}
+		writeJSON(w, 200, updated)
+		return
+	}
+	if (path == "/ssf/subjects/add" || path == "/ssf/subjects/remove") && r.Method == http.MethodPost {
+		var doc map[string]any
+		_ = json.Unmarshal(body, &doc)
+		tx.mu.Lock()
+		tx.subjectCalls = append(tx.subjectCalls, subjectCall{path: path, body: doc})
+		tx.mu.Unlock()
+		w.Header().Set("Content-Length", "0")
+		w.WriteHeader(204)
+		return
+	}
 	if path == "/ssf/verify" {
 		var doc map[string]any
 		_ = json.Unmarshal(body, &doc)
@@ -186,6 +263,13 @@ func (tx *transmitter) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.HasPrefix(path, "/ssf/poll/") {
+		tx.mu.Lock()
+		pollStatus := tx.pollStatus
+		tx.mu.Unlock()
+		if pollStatus != 0 && pollStatus != 200 {
+			writeJSON(w, pollStatus, map[string]any{"error": "poll_failed"})
+			return
+		}
 		var doc struct {
 			Ack     []string                     `json:"ack"`
 			SetErrs map[string]map[string]string `json:"setErrs"`
@@ -232,6 +316,12 @@ func (tx *transmitter) pollBody() []byte {
 	}
 	b.WriteString(`},"moreAvailable":false}`)
 	return []byte(b.String())
+}
+
+func (tx *transmitter) calls() []subjectCall {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	return append([]subjectCall(nil), tx.subjectCalls...)
 }
 
 func (tx *transmitter) deliver(eventType string, subID map[string]any, extra map[string]any, key *rsa.PrivateKey, aud, iss string) string {
