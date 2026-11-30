@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/rcbj/iya-pep-go"
 )
 
 var frontChannel = []string{"access_token", "id_token", "refresh_token", "token_type"}
@@ -107,6 +109,7 @@ type RelyingParty struct {
 	nonces       map[string]string
 	store        SessionStore
 	sessionLocks map[string]*sessionLock
+	embedded     *pep.Pep
 }
 
 func (rp *RelyingParty) Config() map[string]any   { return rp.config }
@@ -206,12 +209,23 @@ func Create(config map[string]any) (*RelyingParty, error) {
 	if err != nil {
 		return nil, err
 	}
+	embedded, err := buildEmbedded(config, metadata, dpop)
+	if err != nil {
+		return nil, err
+	}
+	if embedded != nil {
+		if err := embedded.Start(); err != nil {
+			embedded.Close()
+			return nil, pepFailure(err)
+		}
+	}
 	return &RelyingParty{
 		config:       config,
 		metadata:     metadata,
 		key:          key,
 		algs:         algs,
 		dpop:         dpop,
+		embedded:     embedded,
 		usedCodes:    map[string]float64{},
 		nonces:       map[string]string{},
 		store:        NewMemorySessionStore(),

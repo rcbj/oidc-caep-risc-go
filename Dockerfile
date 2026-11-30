@@ -8,7 +8,9 @@ FROM golang:1.27-bookworm AS test
 WORKDIR /src
 # Only what the build and the suite read, so a new trust chain in demo/
 # generated does not retest anything.
-COPY go.mod ./
+# go.sum pins github.com/rcbj/iya-pep-go. Both stages download it; a missing
+# module fails the build. The suite does not skip the PEP tests.
+COPY go.mod go.sum ./
 COPY *.go ./
 COPY scripts scripts
 COPY demo/main.go demo/main_test.go demo/oidc.json demo/
@@ -17,7 +19,7 @@ RUN go test ./...
 
 FROM golang:1.27-bookworm AS build
 WORKDIR /src
-COPY go.mod ./
+COPY go.mod go.sum ./
 COPY *.go ./
 COPY demo/main.go demo/main.go
 COPY demo/public demo/public

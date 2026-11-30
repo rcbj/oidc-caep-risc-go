@@ -4,6 +4,7 @@
 package main
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -18,10 +19,13 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
+	"github.com/rcbj/iya-pep-go"
 	"github.com/rcbj/oidc-caep-risc-go"
 )
 
@@ -34,8 +38,9 @@ const (
 )
 
 type session struct {
-	Login   *oidc.Login
-	Expires float64
+	Login    *oidc.Login
+	Userinfo map[string]any
+	Expires  float64
 }
 
 type liveEvent struct {
@@ -119,8 +124,18 @@ func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", application.route)
 	server := &http.Server{Addr: fmt.Sprintf("0.0.0.0:%d", port), Handler: mux}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = server.Shutdown(shutdownCtx)
+	}()
 	fmt.Printf("oidc-caep-risc-go demo on port %d\n", port)
-	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	err := server.ListenAndServe()
+	application.stopBackground()
+	if err != nil && err != http.ErrServerClosed {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
@@ -267,6 +282,21 @@ func (a *app) route(w http.ResponseWriter, r *http.Request) {
 		a.logout(w, r)
 		return
 	}
+	if path == "/attribute-protected" {
+		a.decide(w, r, "read", "attribute-protected", "attr1", false, "")
+		return
+	}
+	if strings.HasPrefix(path, "/orders/") {
+		orderID := path[len("/orders/"):]
+		if orderID != "" && !strings.Contains(orderID, "/") {
+			action := "write"
+			if r.Method == http.MethodGet {
+				action = "read"
+			}
+			a.decide(w, r, action, "order", orderID, true, orderID)
+			return
+		}
+	}
 	a.send(w, 404, page("Not found", "<h1>Not found</h1>"), "text/html; charset=utf-8", nil)
 }
 
@@ -298,20 +328,19 @@ func (a *app) home(w http.ResponseWriter, r *http.Request) {
 	}
 	if sess != nil && sess.Login != nil {
 		login := sess.Login
-		who := login.PreferredUsername
-		if who == "" {
-			who = login.Email
+		info := map[string]any{}
+		if rp != nil {
+			info = a.userinfo(rp, sid, sess)
 		}
-		if who == "" {
-			who = login.Subject
-		}
+		who := displayName(login, info)
 		rows := ""
 		for _, row := range [][2]string{
 			{"Subject", login.Subject},
 			{"Issuer", login.Issuer},
-			{"Email", login.Email},
-			{"Name", login.Name},
-			{"Username", login.PreferredUsername},
+			{"Email", firstText(login.Email, info["email"])},
+			{"Name", firstText(login.Name, info["name"])},
+			{"Username", who},
+			{"acr", acrOf(login, info)},
 		} {
 			if row[1] == "" {
 				continue
@@ -319,7 +348,7 @@ func (a *app) home(w http.ResponseWriter, r *http.Request) {
 			rows += "<tr><th>" + html.EscapeString(row[0]) + "</th><td>" + html.EscapeString(row[1]) + "</td></tr>"
 		}
 		body := "<h1>Signed in as " + html.EscapeString(who) + "</h1><table class=\"facts\">" + rows + "</table><p><small>" + html.EscapeString(tokenLine) + " The access token and the refresh token stay in this process. This page does not show them.</small></p><p><small>Shared Signals: " + html.EscapeString(a.state()) + "</small></p><form method=\"post\" action=\"/logout\"><button type=\"submit\">Sign out</button></form>"
-		a.send(w, 200, page("Signed in", body), "text/html; charset=utf-8", nil)
+		a.send(w, 200, pageAccount("Signed in", body, who), "text/html; charset=utf-8", nil)
 		return
 	}
 	issuer := ""
@@ -339,27 +368,42 @@ func (a *app) home(w http.ResponseWriter, r *http.Request) {
 // liveStatus reports the sign-in and the Shared Signals events this process
 // has accepted, for scripts/live_iya_sts.py. It never includes a token.
 func (a *app) liveStatus(w http.ResponseWriter, r *http.Request) {
-	_, sess := a.sessionOf(r)
-	var subject any
-	if sess != nil && sess.Login != nil {
-		who := sess.Login.PreferredUsername
-		if who == "" {
-			who = sess.Login.Email
-		}
-		if who == "" {
-			who = sess.Login.Subject
-		}
-		if who != "" {
-			subject = who
-		}
-	}
+	sid, sess := a.sessionOf(r)
 	a.mu.Lock()
+	rp := a.rp
 	events := append([]liveEvent{}, a.events...)
 	state := a.receiverState
 	a.mu.Unlock()
+	var info map[string]any
+	if sess != nil && rp != nil {
+		info = a.userinfo(rp, sid, sess)
+	} else if sess != nil {
+		info = sess.Userinfo
+	}
+	var subject, username, sub, acr any
+	if sess != nil && sess.Login != nil {
+		if who := displayName(sess.Login, info); who != "" {
+			subject = who
+			username = who
+		}
+		if sess.Login.Subject != "" {
+			sub = sess.Login.Subject
+		}
+		if text := acrOf(sess.Login, info); text != "" {
+			acr = text
+		}
+	}
+	var pepStatus any
+	if rp != nil && rp.Pep() != nil {
+		pepStatus = rp.Pep().Status()
+	}
 	raw, _ := json.Marshal(map[string]any{
 		"signedIn": sess != nil,
 		"subject":  subject,
+		"username": username,
+		"sub":      sub,
+		"acr":      acr,
+		"pep":      pepStatus,
 		"receiver": state,
 		"events":   events,
 	})
@@ -399,7 +443,7 @@ func (a *app) login(w http.ResponseWriter, r *http.Request) {
 		a.send(w, 500, page("Error", message("Something went wrong", err.Error(), "")), "text/html; charset=utf-8", nil)
 		return
 	}
-	request, err := rp.Authorize()
+	request, err := rp.AuthorizeOptions(oidc.AuthorizeOptions{Prompt: r.URL.Query().Get("prompt")})
 	if err != nil {
 		a.send(w, 500, page("Error", message("Something went wrong", err.Error(), "")), "text/html; charset=utf-8", nil)
 		return
@@ -439,9 +483,11 @@ func (a *app) callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.mu.Lock()
-	a.sessions[sid] = &session{Login: login, Expires: float64(time.Now().Unix()) + 8*3600}
+	held := &session{Login: login, Expires: float64(time.Now().Unix()) + 8*3600}
+	a.sessions[sid] = held
 	receiver := a.receiver
 	a.mu.Unlock()
+	_ = a.userinfo(rp, sid, held)
 	if receiver != nil {
 		receiver.Track(oidc.TrackedFromLogin(sid, login, nil))
 	}
@@ -646,7 +692,16 @@ func message(heading, problem, link string) string {
 }
 
 func page(title, body string) string {
-	return "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>" + html.EscapeString(title) + "</title><link rel=\"stylesheet\" href=\"/styles.css\"></head>\n<body><header><a href=\"/\">oidc-caep-risc demo</a></header><main>\n" + body + "\n</main><footer>A traditional web application signing in with OpenID Connect through oidc-caep-risc.</footer></body>\n</html>\n"
+	return pageAccount(title, body, "")
+}
+
+func pageAccount(title, body, account string) string {
+	menu := ""
+	if account != "" {
+		menu = `<details class="acct-menu"><summary>` + html.EscapeString(account) + `</summary><div role="menu"><a role="menuitem" href="/login?prompt=login">Sign in with another account</a><form method="post" action="/logout"><button type="submit">Sign out</button></form></div></details>`
+	}
+	nav := `<nav class="site-nav"><a href="/attribute-protected">Attribute-protected</a> <a href="/orders/42">Order 42</a></nav>`
+	return "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>" + html.EscapeString(title) + "</title><link rel=\"stylesheet\" href=\"/styles.css\"></head>\n<body><header><a href=\"/\">oidc-caep-risc demo</a>" + nav + menu + "</header><main>\n" + body + "\n</main><footer>A traditional web application signing in with OpenID Connect through oidc-caep-risc.</footer></body>\n</html>\n"
 }
 
 func (a *app) seal(value map[string]string) string {
@@ -710,6 +765,144 @@ func sprint(v any) string {
 		return s
 	}
 	return fmt.Sprint(v)
+}
+
+func (a *app) stopBackground() {
+	a.mu.Lock()
+	receiver := a.receiver
+	rp := a.rp
+	a.receiver = nil
+	a.mu.Unlock()
+	if receiver != nil {
+		receiver.Stop()
+	}
+	if rp != nil {
+		rp.Close()
+	}
+}
+
+func (a *app) readyParty() *oidc.RelyingParty {
+	a.mu.Lock()
+	loaded := a.loaded
+	rp := a.rp
+	a.mu.Unlock()
+	if loaded {
+		return rp
+	}
+	party, _ := a.relyingParty()
+	return party
+}
+
+func (a *app) decide(w http.ResponseWriter, r *http.Request, action, resourceType, resourceID string, order bool, orderID string) {
+	sid, sess := a.sessionOf(r)
+	if sess == nil || sess.Login == nil {
+		a.send(w, http.StatusUnauthorized, page("Sign in first", "<h1>Sign in first</h1><p><a href=\"/login\">Sign in</a></p>"), "text/html; charset=utf-8", nil)
+		return
+	}
+	rp := a.readyParty()
+	if rp == nil || rp.Pep() == nil {
+		a.send(w, http.StatusForbidden, page("Not allowed", "<h1>Not allowed</h1><p>No decision could be asked for.</p>"), "text/html; charset=utf-8", nil)
+		return
+	}
+	info := a.userinfo(rp, sid, sess)
+	decision := rp.Decide(sess.Login, pep.Access{}.Of(action, resourceType, resourceID), info)
+	who := displayName(sess.Login, info)
+	if decision.IsPermit() {
+		if order {
+			body := "<h1>Order " + html.EscapeString(orderID) + "</h1><p>The PEP permitted <code>" + html.EscapeString(action) + "</code>.</p>"
+			a.send(w, decision.HTTPStatus(), pageAccount("Order "+orderID, body, who), "text/html; charset=utf-8", nil)
+			return
+		}
+		body := "<h1>Allowed</h1><p>The PEP permitted it: your <code>attr1</code> is <code>abc123</code>.</p>"
+		a.send(w, decision.HTTPStatus(), pageAccount("Allowed", body, who), "text/html; charset=utf-8", nil)
+		return
+	}
+	a.send(w, decision.HTTPStatus(), pageAccount("Not allowed", "<h1>Not allowed</h1>", who), "text/html; charset=utf-8", nil)
+}
+
+// userinfo asks UserInfo when the relying party is already loaded. A failure
+// keeps the last result and never fails the sign-in.
+func (a *app) userinfo(rp *oidc.RelyingParty, sid string, sess *session) map[string]any {
+	if sess == nil {
+		return nil
+	}
+	if rp == nil || sess.Login == nil || sess.Login.Subject == "" || sid == "" {
+		return sess.Userinfo
+	}
+	access, err := rp.SessionAccessToken(sid)
+	if err != nil {
+		return sess.Userinfo
+	}
+	info, err := rp.UserInfo(access.AccessToken, sess.Login.Subject)
+	if err != nil || info == nil {
+		return sess.Userinfo
+	}
+	a.mu.Lock()
+	if current := a.sessions[sid]; current != nil {
+		current.Userinfo = info
+	} else {
+		sess.Userinfo = info
+	}
+	a.mu.Unlock()
+	return info
+}
+
+func displayName(login *oidc.Login, info map[string]any) string {
+	if login == nil {
+		return ""
+	}
+	claims := map[string]any{}
+	for key, value := range login.Claims {
+		claims[key] = value
+	}
+	for key, value := range info {
+		claims[key] = value
+	}
+	for _, key := range []string{"username", "preferred_username"} {
+		if text, ok := claims[key].(string); ok && text != "" {
+			return text
+		}
+	}
+	if login.PreferredUsername != "" {
+		return login.PreferredUsername
+	}
+	return login.Subject
+}
+
+func acrOf(login *oidc.Login, info map[string]any) string {
+	if login == nil {
+		return ""
+	}
+	claims := map[string]any{}
+	for key, value := range login.Claims {
+		claims[key] = value
+	}
+	for key, value := range info {
+		claims[key] = value
+	}
+	switch value := claims["acr"].(type) {
+	case string:
+		return value
+	case []any:
+		parts := make([]string, 0, len(value))
+		for _, item := range value {
+			text := sprint(item)
+			if strings.TrimSpace(text) != "" {
+				parts = append(parts, text)
+			}
+		}
+		return strings.Join(parts, " ")
+	default:
+		return ""
+	}
+}
+
+func firstText(have string, extra any) string {
+	if have != "" {
+		return have
+	}
+	text, _ := extra.(string)
+	return text
 }
 
 func number(v any) int {

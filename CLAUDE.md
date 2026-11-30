@@ -15,7 +15,8 @@ Go 1.27. Cryptography is the standard library.
 | package `oidc` | The library. `FromFile`, `Authorize`, `Complete`. |
 | `*_test.go` | `go test ./...`. A stub provider and a stub transmitter. No live iya-sts. `trust_chain_test.go`: the install script writes the whole chain to `tlsCa`'s path; the library trusts an HTTPS provider through that file, checks the host name, and refuses a forged leaf before the real CAs. |
 | `demo` | `demo/main.go` and `demo/public/`. Config is `demo/oidc.json`. Message pages (errors, a failed sign-in) go through `message()`, an `html/template`, never string concatenation; `demo/main_test.go` checks it escapes the problem text. |
-| `scripts` | `configure_iya_sts.py` registers the confidential client (with `oauthIdTokenSignedResponseAlg` RS256, matching the default allow-list) and writes the listener CA trust chain to the file `tlsCa` names. `trust_chain.py` holds `save_trust_chain()` and refreshes that file. `live_iya_sts.py` is the live sign-in, separate from the unit suite. |
+| `scripts` | `configure_iya_sts.py` registers the confidential client (with `oauthIdTokenSignedResponseAlg` RS256, matching the default allow-list) and writes the listener CA trust chain to the file `tlsCa` names. `--pep` (bare means local) also registers the embedded PEP; the certificate CN is the service account's name. `trust_chain.py` holds `save_trust_chain()` and refreshes that file. `live_iya_sts.py` is the live sign-in, separate from the unit suite. |
+| `docs/remote-pep.md` | How to configure and call the embedded PEP. |
 | `Dockerfile`, `docker-compose.yml` | The demo image. Compose uses host networking. |
 
 ## Usage
@@ -36,6 +37,8 @@ Shared with the six sibling libraries: same JSON keys, same defaults. `applySett
 DPoP is `dpop.go`: an ES256 key (generated in memory, or `dpopKey`), proofs on PAR and token requests (`postForm`) and on resource calls (`resourceSend`: UserInfo, `ResourceRequest`, the SSF receiver with `ReceiverOptions.Client`), one retry on `use_dpop_nonce`, the latest nonce per origin. `token()` refuses a `token_type` that does not match whether a proof was sent.
 
 The session cache is `sessions.go`: `CompleteSession`, `SessionAccessToken` (refresh at 30 s or less left; a failed refresh deletes the entry, error code `session`), `RemoveSession`, a replaceable `SessionStore`. The demo uses it, and its receiver passes `Client: rp`.
+
+A `pep` section is off unless present (`pep.go`, `docs/remote-pep.md`). `Create` builds `github.com/rcbj/iya-pep-go` and calls `Start`. `Decide` with no section is Unavailable, HTTP 403, never a Permit and never an error. The assertion key is refused when its RFC 7638 thumbprint (`PEMThumbprint`) matches the relying-party key or the DPoP key. This library has no Shared Signals TLS client key. The receiver adds `pep-policies-changed` when the PEP wants events, PATCHes a reused stream, and Add Subject / Remove Subject are on unless `ssf.addSubjects` is false. The demo's `/attribute-protected` and `/orders/{id}` ask the PEP. `go.sum` pins the module; both Docker stages download it, and the PEP tests do not skip.
 
 The stub provider in `rp_test.go` has a knob per rule (`dpopAlgs`, `asNonce`, `rsNonce`, `acr`, `noTyp`, `noAtHash`, `iatAhead`, `expiresIn`, `forceType`, `refreshFails`, `requirePAR`, `idAlgs`) and verifies DPoP proofs; `profile_test.go` holds the tests for each point. The stub transmitter checks DPoP when `dpopToken` is set.
 

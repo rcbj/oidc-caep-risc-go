@@ -69,6 +69,24 @@ err = rp.RemoveSession(sessionID)                           // sign-out
 
 `ReceiverOptions{Client: rp, Scope: "ssf.manage"}` makes every transmitter call with `rp`'s client-credentials token for that scope, as a DPoP-bound token with proofs when DPoP is on. `Headers` still works when `Client` is nil.
 
+## The embedded remote PEP
+
+A `pep` section, present only when you want one, builds [`iya-pep-go`](https://github.com/rcbj/iya-pep-go) inside this process. `Decide` returns Unavailable when the section is absent, when no policy is held, when iya-sts cannot be reached, or when the engine faults. That is a refusal: `HTTPStatus` is 200 only for a Permit and 403 otherwise. It does not return an error for those failures. A missing sign-in is a Deny and the PDP is not asked.
+
+```go
+import "github.com/rcbj/iya-pep-go"
+
+decision := rp.Decide(login, pep.Access{}.Of("read", "order", id), userinfo)
+if decision.IsPermit() {
+    // carry out decision.Obligations(), then serve the page
+}
+_ = decision.HTTPStatus()
+```
+
+The PEP's key is its own. This library refuses a `pep.assertionKey` whose thumbprint equals the `private_key_jwt` key or the DPoP key. It holds no Shared Signals TLS client key. `docs/remote-pep.md` is the setup: `scripts/configure_iya_sts.py --pep` (a bare `--pep` is local), the catalogue row, and the demo's `GET /attribute-protected` and `GET /orders/42`.
+
+The module is required. `go.sum` pins `github.com/rcbj/iya-pep-go`. The Docker test stage and the demo build both download it, and a missing module fails the build. The PEP tests do not skip.
+
 ## Tests
 
 ```bash
