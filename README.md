@@ -85,7 +85,7 @@ _ = decision.HTTPStatus()
 
 The PEP's key is its own. This library refuses a `pep.assertionKey` whose thumbprint equals the `private_key_jwt` key or the DPoP key. It holds no Shared Signals TLS client key. `docs/remote-pep.md` is the setup: `scripts/configure_iya_sts.py --pep` (a bare `--pep` is local), the catalogue row, and the demo's `GET /attribute-protected` and `GET /orders/42`.
 
-The module is required. `go.sum` pins `github.com/rcbj/iya-pep-go`. The Docker test stage and the demo build both download it, and a missing module fails the build. The PEP tests do not skip.
+**The PEP is optional, and compiled only with the `iyapep` build tag** (`go build -tags iyapep`), as Rust's library has an optional `pep` feature. Without the tag nothing links `github.com/rcbj/iya-pep-go`, `rp.Pep()`, `rp.Decide` and `rp.DecideSession` do not exist, and a configuration with a `pep` section is refused at load: `pep is configured, and this build has no embedded PEP: build with -tags iyapep (github.com/rcbj/iya-pep-go)`. `go.mod` pins the module to one commit. The Docker test stage runs the suite without the tag and with it, the demo image is built with it, and the PEP tests do not skip.
 
 ## Tests
 

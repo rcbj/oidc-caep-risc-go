@@ -8,22 +8,25 @@ FROM golang:1.27-bookworm AS test
 WORKDIR /src
 # Only what the build and the suite read, so a new trust chain in demo/
 # generated does not retest anything.
-# go.sum pins github.com/rcbj/iya-pep-go. Both stages download it; a missing
-# module fails the build. The suite does not skip the PEP tests.
+# go.sum pins github.com/rcbj/iya-pep-go. The embedded PEP is optional,
+# compiled only with the iyapep build tag, so the suite runs twice: without
+# the tag (a pep section is refused and nothing links iya-pep-go) and with it
+# (the PEP tests). A missing module fails the build; no PEP test is skipped.
 COPY go.mod go.sum ./
 COPY *.go ./
 COPY scripts scripts
-COPY demo/main.go demo/main_test.go demo/oidc.json demo/
+COPY demo/main.go demo/main_test.go demo/pep.go demo/pep_off.go demo/oidc.json demo/
 COPY demo/public demo/public
-RUN go test ./...
+RUN go test ./... && go test -tags iyapep ./...
 
 FROM golang:1.27-bookworm AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 COPY *.go ./
-COPY demo/main.go demo/main.go
+COPY demo/main.go demo/pep.go demo/pep_off.go demo/
 COPY demo/public demo/public
-RUN go build -o /out/oidc-caep-risc-demo ./demo
+# The demo image carries the embedded PEP.
+RUN go build -tags iyapep -o /out/oidc-caep-risc-demo ./demo
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl curl ca-certificates && rm -rf /var/lib/apt/lists/*

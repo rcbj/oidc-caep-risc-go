@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 
+//go:build iyapep
+
 package oidc
 
 import (
-	"encoding/json"
 	"errors"
 	"strings"
 
@@ -19,38 +20,74 @@ const (
 	dpopKeyMessage = "pep.assertionKey is the DPoP key; the PEP needs a key of its own"
 )
 
-// Pep is the embedded remote PEP, or nil when the configuration has no pep section.
-func (rp *RelyingParty) Pep() *pep.Pep {
-	if rp == nil {
-		return nil
+// pepGuard is iya-pep-go's PEP as embeddedPEP (pep_hook.go).
+type pepGuard struct{ p *pep.Pep }
+
+func (g *pepGuard) Start() error {
+	if err := g.p.Start(); err != nil {
+		return pepFailure(err)
 	}
-	return rp.embedded
+	return nil
 }
 
-// Close stops the embedded PEP. A client with no pep section has nothing to stop.
-func (rp *RelyingParty) Close() {
-	if rp == nil || rp.embedded == nil {
-		return
+func (g *pepGuard) Close() { g.p.Close() }
+
+func (g *pepGuard) wantsEvents() bool {
+	cfg := g.p.Config()
+	if cfg == nil {
+		return false
 	}
-	rp.embedded.Close()
+	return cfg.Mode == pep.ModeLocal || cfg.PermitCacheMS > 0
+}
+
+func (g *pepGuard) application() string {
+	cfg := g.p.Config()
+	if cfg == nil {
+		return ""
+	}
+	return cfg.Application
+}
+
+func (g *pepGuard) onPolicyEvent(payload map[string]any) { g.p.OnPolicyEventMap(payload) }
+
+func (g *pepGuard) setEventStream(state string) {
+	stream := pep.EventStream(state)
+	g.p.SetEventStream(&stream)
+}
+
+// Pep is the embedded remote PEP, or nil when the configuration has no pep section.
+func (rp *RelyingParty) Pep() *pep.Pep {
+	if rp == nil || rp.embedded == nil {
+		return nil
+	}
+	guard, ok := rp.embedded.(*pepGuard)
+	if !ok {
+		return nil
+	}
+	return guard.p
 }
 
 // Decide asks the embedded PEP. No pep section is Unavailable, never a Permit
 // and never an error. A missing sign-in is a Deny and the PDP is not asked.
 func (rp *RelyingParty) Decide(login *Login, access pep.Access, userinfo map[string]any) pep.Decision {
-	if rp == nil || rp.embedded == nil {
+	embedded := rp.Pep()
+	if embedded == nil {
 		return pep.Unavailable("no pep section is configured")
 	}
 	if login == nil {
 		return pep.Deny("no signed-in session")
 	}
-	return rp.embedded.Decide(subjectWithUserinfo(login, userinfo), access)
+	subject, err := subjectWithUserinfo(login, userinfo)
+	if err != nil {
+		return pep.Unavailable("the sign-in's claims cannot be sent: " + err.Error())
+	}
+	return embedded.Decide(subject, access)
 }
 
 // DecideSession asks the PEP about the sign-in kept for sessionID.
 // A store error is Unavailable. A session that is gone is a Deny.
 func (rp *RelyingParty) DecideSession(sessionID string, access pep.Access) pep.Decision {
-	if rp == nil || rp.embedded == nil {
+	if rp.Pep() == nil {
 		return pep.Unavailable("no pep section is configured")
 	}
 	login, err := rp.Session(sessionID)
@@ -63,7 +100,7 @@ func (rp *RelyingParty) DecideSession(sessionID string, access pep.Access) pep.D
 	return rp.Decide(login, access, nil)
 }
 
-func buildEmbedded(config, metadata map[string]any, dpop *dpopKey) (*pep.Pep, error) {
+func buildEmbedded(config, metadata map[string]any, dpop *dpopKey) (embeddedPEP, error) {
 	raw, present := config["pep"]
 	if !present || raw == nil {
 		return nil, nil
@@ -91,11 +128,7 @@ func buildEmbedded(config, metadata map[string]any, dpop *dpopKey) (*pep.Pep, er
 	if issuer == "" {
 		issuer = strings.TrimSpace(sprint(config["issuer"]))
 	}
-	obj, err := pepSectionObject(given)
-	if err != nil {
-		return nil, err
-	}
-	pepConfig, err := (*pep.PepConfig)(nil).FromJSON(obj, issuer, sprint(config["clientId"]))
+	pepConfig, err := new(pep.PepConfig).FromMap(given, issuer, sprint(config["clientId"]))
 	if err != nil {
 		return nil, pepFailure(err)
 	}
@@ -107,19 +140,7 @@ func buildEmbedded(config, metadata map[string]any, dpop *dpopKey) (*pep.Pep, er
 		embedded.Close()
 		return nil, err
 	}
-	return embedded, nil
-}
-
-func pepSectionObject(section map[string]any) (*pep.Object, error) {
-	raw, err := json.Marshal(section)
-	if err != nil {
-		return nil, errCause("config", "pep must be an object", err)
-	}
-	obj, ok := pep.ParseObject(string(raw))
-	if !ok || obj == nil {
-		return nil, errCode("config", "pep must be an object")
-	}
-	return obj, nil
+	return &pepGuard{p: embedded}, nil
 }
 
 func pepFailure(err error) error {
@@ -151,8 +172,8 @@ func refuseSharedKey(embedded *pep.Pep, privatePEM string, dpop *dpopKey) error 
 	return nil
 }
 
-func subjectWithUserinfo(login *Login, userinfo map[string]any) pep.Subject {
-	return pep.Subject{}.User(subjectID(login), propertiesOf(login, userinfo))
+func subjectWithUserinfo(login *Login, userinfo map[string]any) (pep.Subject, error) {
+	return pep.Subject{}.UserOf(subjectID(login), propertiesOf(login, userinfo))
 }
 
 func subjectID(login *Login) string {
@@ -170,7 +191,7 @@ func subjectID(login *Login) string {
 	return login.Subject
 }
 
-func propertiesOf(login *Login, userinfo map[string]any) *pep.Object {
+func propertiesOf(login *Login, userinfo map[string]any) map[string]any {
 	props := map[string]any{}
 	if login != nil {
 		for key, value := range login.Claims {
@@ -180,24 +201,5 @@ func propertiesOf(login *Login, userinfo map[string]any) *pep.Object {
 	for key, value := range userinfo {
 		props[key] = value
 	}
-	raw, err := json.Marshal(props)
-	if err != nil {
-		return pep.NewObject()
-	}
-	obj, ok := pep.ParseObject(string(raw))
-	if !ok || obj == nil {
-		return pep.NewObject()
-	}
-	return obj
-}
-
-func wantsEvents(rp *RelyingParty) bool {
-	if rp == nil || rp.embedded == nil {
-		return false
-	}
-	cfg := rp.embedded.Config()
-	if cfg == nil {
-		return false
-	}
-	return cfg.Mode == pep.ModeLocal || cfg.PermitCacheMS > 0
+	return props
 }
