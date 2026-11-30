@@ -141,6 +141,16 @@ func (rp *RelyingParty) SessionAccessToken(sessionID string) (Access, error) {
 		return Access{}, refusal
 	}
 	refreshed.Session = sessionID
+	// The refresh grant took time. RemoveSession takes this session's lock,
+	// so in this process the session cannot have been removed meanwhile, but
+	// a store shared with other processes can lose it to their sign-out or
+	// revocation. A session that is gone stays gone: the fresh tokens are
+	// dropped rather than written back.
+	if current, err := store.Get(sessionID); err != nil {
+		return Access{}, errCause("session", "the session store could not be read: "+err.Error(), err)
+	} else if current == nil {
+		return Access{}, errCode("session", "the session was removed while its tokens were refreshed")
+	}
 	if err := store.Set(sessionID, refreshed); err != nil {
 		return Access{}, errCause("session", "the session store refused the refreshed tokens: "+err.Error(), err)
 	}
@@ -157,18 +167,23 @@ func (rp *RelyingParty) Session(sessionID string) (*Login, error) {
 }
 
 // RemoveSession clears a session's tokens: sign-out, or a CAEP session-revoked.
+// It takes the session's lock, so a refresh already in flight finishes first
+// and cannot write the session back afterwards.
 func (rp *RelyingParty) RemoveSession(sessionID string) error {
 	if sessionID == "" {
 		return nil
 	}
+	unlock := rp.lockSession(sessionID)
+	defer unlock()
 	if err := rp.SessionStore().Delete(sessionID); err != nil {
 		return errCause("session", "the session store could not remove the session: "+err.Error(), err)
 	}
 	return nil
 }
 
-// lockSession serialises refreshes of one session in this process, so a
-// rotated refresh token is not spent twice.
+// lockSession serialises refreshes and removal of one session in this
+// process, so a rotated refresh token is not spent twice and a removed
+// session is not written back by a refresh.
 func (rp *RelyingParty) lockSession(sessionID string) func() {
 	rp.mu.Lock()
 	lock := rp.sessionLocks[sessionID]

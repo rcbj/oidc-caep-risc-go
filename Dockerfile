@@ -17,7 +17,9 @@ COPY *.go ./
 COPY scripts scripts
 COPY demo/main.go demo/main_test.go demo/pep.go demo/pep_off.go demo/oidc.json demo/
 COPY demo/public demo/public
-RUN go test ./... && go test -tags iyapep ./...
+# -race: the TestConcurrency tests (concurrency_test.go, demo/concurrency_test.go)
+# rely on the race detector, with and without the tag.
+RUN go test -race ./... && go test -race -tags iyapep ./...
 
 FROM golang:1.27-bookworm AS build
 WORKDIR /src

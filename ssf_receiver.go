@@ -168,11 +168,18 @@ func NewSignalsReceiver(transmitter string, onEnd func([]string, SignalEvent), o
 	return receiver, nil
 }
 
-// Stream is the stream the receiver is polling, once started.
+// Stream is a copy of the stream the receiver is polling, once started.
 func (r *SignalsReceiver) Stream() map[string]any {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.stream
+	if r.stream == nil {
+		return nil
+	}
+	copied := make(map[string]any, len(r.stream))
+	for key, value := range r.stream {
+		copied[key] = value
+	}
+	return copied
 }
 
 func (r *SignalsReceiver) Track(session map[string]any) {
@@ -314,7 +321,9 @@ func (r *SignalsReceiver) jwks(force bool) ([]map[string]any, error) {
 }
 
 func (r *SignalsReceiver) ensureStream() (map[string]any, error) {
+	r.mu.Lock()
 	endpoint := sprint(r.config["configuration_endpoint"])
+	r.mu.Unlock()
 	status, parsed, _, err := r.call("GET", endpoint, nil)
 	if err != nil {
 		return nil, err
