@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 
+//go:build iyapep
+
 package oidc
 
 import (
@@ -670,4 +672,33 @@ print(csr_path)
 		t.Fatalf("subject %s", text)
 	}
 	_ = os.Remove(csrPath)
+}
+
+// pep_hook.go keeps the event type and the stream states as strings so that
+// a build without the tag does not import the package; they must be its.
+func TestHookConstantsAreThePackages(t *testing.T) {
+	if policiesChangedEvent != pep.PoliciesChangedEvent {
+		t.Fatal(policiesChangedEvent)
+	}
+	for mine, theirs := range map[string]pep.EventStream{
+		pepStreamRequested: pep.EventStreamRequested,
+		pepStreamExcluded:  pep.EventStreamExcluded,
+		pepStreamDown:      pep.EventStreamDown,
+	} {
+		if mine != string(theirs) {
+			t.Fatal(mine, theirs)
+		}
+	}
+}
+
+// A claim the PEP cannot send makes the decision Unavailable, never a
+// Permit decided on a subject that lost its claims.
+func TestAClaimThatCannotBeSentIsUnavailable(t *testing.T) {
+	stub := startProvider(t)
+	rp := mustCreate(t, stub.config(map[string]any{"signals": false, "pep": pepSection(t, map[string]any{"signals": nil})}))
+	t.Cleanup(rp.Close)
+	decision := rp.Decide(&Login{Subject: "user-1"}, pep.Access{}.Of("read", "order", "1"), map[string]any{"bad": make(chan int)})
+	if decision.Kind() != pep.KindUnavailable || !strings.Contains(decision.Why(), "cannot be sent") {
+		t.Fatalf("%+v", decision)
+	}
 }

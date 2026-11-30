@@ -11,8 +11,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/rcbj/iya-pep-go"
 )
 
 const pollMethod = "urn:ietf:rfc:8936"
@@ -87,7 +85,7 @@ type SignalsReceiver struct {
 
 	added     map[string]bool
 	addedMu   sync.Mutex
-	pepStream *pep.EventStream
+	pepStream *string
 
 	mu       sync.Mutex
 	config   map[string]any
@@ -116,8 +114,8 @@ func NewSignalsReceiver(transmitter string, onEnd func([]string, SignalEvent), o
 	} else {
 		events = append([]string(nil), events...)
 	}
-	if wantsEvents(opts.Client) && !containsString(events, pep.PoliciesChangedEvent) {
-		events = append(events, pep.PoliciesChangedEvent)
+	if wantsEvents(opts.Client) && !containsString(events, policiesChangedEvent) {
+		events = append(events, policiesChangedEvent)
 	}
 	endOn := opts.EndOn
 	if len(endOn) == 0 {
@@ -165,7 +163,7 @@ func NewSignalsReceiver(transmitter string, onEnd func([]string, SignalEvent), o
 		handlers:        map[string][]func(SignalEvent){},
 	}
 	if wantsEvents(opts.Client) {
-		receiver.On(pep.PoliciesChangedEvent, receiver.policyEvent)
+		receiver.On(policiesChangedEvent, receiver.policyEvent)
 	}
 	return receiver, nil
 }
@@ -427,7 +425,7 @@ func (r *SignalsReceiver) Stop() {
 		}
 	}
 	r.mu.Unlock()
-	down := pep.EventStreamDown
+	down := pepStreamDown
 	r.reportPep(&down)
 	if done == nil {
 		return
@@ -503,7 +501,7 @@ func (r *SignalsReceiver) PollOnce() (bool, error) {
 	result, err := f.result, f.err
 	r.mu.Unlock()
 	if err != nil {
-		down := pep.EventStreamDown
+		down := pepStreamDown
 		r.reportPep(&down)
 		return false, err
 	}
@@ -878,25 +876,10 @@ func (r *SignalsReceiver) policyEvent(event SignalEvent) {
 			r.log.Warn(fmt.Sprintf("ssf: handing pep-policies-changed to the PEP failed: %v", recovered))
 		}
 	}()
-	if r.client == nil || r.client.Pep() == nil {
+	if r.client == nil || r.client.embedded == nil {
 		return
 	}
-	r.client.Pep().OnPolicyEvent(nodeFromMap(event.Payload))
-}
-
-func nodeFromMap(payload map[string]any) pep.Node {
-	if payload == nil {
-		return pep.ObjectNode(pep.NewObject())
-	}
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return pep.ObjectNode(pep.NewObject())
-	}
-	node, ok := pep.Load(string(raw))
-	if !ok {
-		return pep.ObjectNode(pep.NewObject())
-	}
-	return node
+	r.client.embedded.onPolicyEvent(event.Payload)
 }
 
 func (r *SignalsReceiver) rememberPepStream(stream map[string]any) {
@@ -911,9 +894,9 @@ func (r *SignalsReceiver) rememberPepStream(stream map[string]any) {
 	} else if requestedKnown {
 		carried = requested
 	}
-	state := pep.EventStreamRequested
+	state := pepStreamRequested
 	if !carried {
-		state = pep.EventStreamExcluded
+		state = pepStreamExcluded
 	}
 	r.mu.Lock()
 	r.pepStream = &state
@@ -925,10 +908,10 @@ func containsPolicy(value any) (bool, bool) {
 	if !ok {
 		return false, false
 	}
-	return containsString(list, pep.PoliciesChangedEvent), true
+	return containsString(list, policiesChangedEvent), true
 }
 
-func (r *SignalsReceiver) pepStreamCopy() *pep.EventStream {
+func (r *SignalsReceiver) pepStreamCopy() *string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.pepStream == nil {
@@ -938,23 +921,23 @@ func (r *SignalsReceiver) pepStreamCopy() *pep.EventStream {
 	return &state
 }
 
-func (r *SignalsReceiver) reportPep(state *pep.EventStream) {
+func (r *SignalsReceiver) reportPep(state *string) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			r.log.Warn(fmt.Sprintf("ssf: reporting the PEP's stream failed: %v", recovered))
 		}
 	}()
-	if !wantsEvents(r.client) || state == nil || r.client.Pep() == nil {
+	if !wantsEvents(r.client) || state == nil {
 		return
 	}
-	r.client.Pep().SetEventStream(state)
+	r.client.embedded.setEventStream(*state)
 }
 
 func (r *SignalsReceiver) applicationAdded() {
-	if !r.subjectsOn || !wantsEvents(r.client) || r.client.Pep() == nil || r.client.Pep().Config() == nil {
+	if !r.subjectsOn || !wantsEvents(r.client) {
 		return
 	}
-	application := r.client.Pep().Config().Application
+	application := r.client.embedded.application()
 	if application == "" {
 		return
 	}

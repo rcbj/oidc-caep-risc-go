@@ -25,7 +25,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/rcbj/iya-pep-go"
 	"github.com/rcbj/oidc-caep-risc-go"
 )
 
@@ -393,10 +392,7 @@ func (a *app) liveStatus(w http.ResponseWriter, r *http.Request) {
 			acr = text
 		}
 	}
-	var pepStatus any
-	if rp != nil && rp.Pep() != nil {
-		pepStatus = rp.Pep().Status()
-	}
+	pepStatus := pepStatusOf(rp)
 	raw, _ := json.Marshal(map[string]any{
 		"signedIn": sess != nil,
 		"subject":  subject,
@@ -800,24 +796,24 @@ func (a *app) decide(w http.ResponseWriter, r *http.Request, action, resourceTyp
 		return
 	}
 	rp := a.readyParty()
-	if rp == nil || rp.Pep() == nil {
+	if !hasPep(rp) {
 		a.send(w, http.StatusForbidden, page("Not allowed", "<h1>Not allowed</h1><p>No decision could be asked for.</p>"), "text/html; charset=utf-8", nil)
 		return
 	}
 	info := a.userinfo(rp, sid, sess)
-	decision := rp.Decide(sess.Login, pep.Access{}.Of(action, resourceType, resourceID), info)
+	permit, status := pepDecide(rp, sess.Login, info, action, resourceType, resourceID)
 	who := displayName(sess.Login, info)
-	if decision.IsPermit() {
+	if permit {
 		if order {
 			body := "<h1>Order " + html.EscapeString(orderID) + "</h1><p>The PEP permitted <code>" + html.EscapeString(action) + "</code>.</p>"
-			a.send(w, decision.HTTPStatus(), pageAccount("Order "+orderID, body, who), "text/html; charset=utf-8", nil)
+			a.send(w, status, pageAccount("Order "+orderID, body, who), "text/html; charset=utf-8", nil)
 			return
 		}
 		body := "<h1>Allowed</h1><p>The PEP permitted it: your <code>attr1</code> is <code>abc123</code>.</p>"
-		a.send(w, decision.HTTPStatus(), pageAccount("Allowed", body, who), "text/html; charset=utf-8", nil)
+		a.send(w, status, pageAccount("Allowed", body, who), "text/html; charset=utf-8", nil)
 		return
 	}
-	a.send(w, decision.HTTPStatus(), pageAccount("Not allowed", "<h1>Not allowed</h1>", who), "text/html; charset=utf-8", nil)
+	a.send(w, status, pageAccount("Not allowed", "<h1>Not allowed</h1>", who), "text/html; charset=utf-8", nil)
 }
 
 // userinfo asks UserInfo when the relying party is already loaded. A failure
