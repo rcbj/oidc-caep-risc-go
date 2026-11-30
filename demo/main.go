@@ -377,7 +377,7 @@ func (a *app) liveStatus(w http.ResponseWriter, r *http.Request) {
 	if sess != nil && rp != nil {
 		info = a.userinfo(rp, sid, sess)
 	} else if sess != nil {
-		info = sess.Userinfo
+		info = a.heldUserinfo(sid, sess)
 	}
 	var subject, username, sub, acr any
 	if sess != nil && sess.Login != nil {
@@ -406,10 +406,11 @@ func (a *app) liveStatus(w http.ResponseWriter, r *http.Request) {
 	a.send(w, 200, string(raw), "application/json", nil)
 }
 
-// rememberLiveEvent records an accepted event for /live-status. The receiver
-// ends a session only when the event's IdP session id matches one it tracks.
-// A session-revoked that matched none leaves this demo's one login in place,
-// so the demo ends that one local session and untracks it.
+// rememberLiveEvent records an accepted event for /live-status. Every
+// signed-in user sees every event. The receiver ends a session when the
+// event names one it tracks; a session-revoked that matched none ends the
+// local sessions whose person (sub) or email is the event's subject, and
+// no one else's.
 func (a *app) rememberLiveEvent(event oidc.SignalEvent) {
 	var jti *string
 	if event.JTI != "" {
@@ -417,20 +418,52 @@ func (a *app) rememberLiveEvent(event oidc.SignalEvent) {
 		jti = &value
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	a.events = append(a.events, liveEvent{Type: event.Type, JTI: jti})
-	if event.Type != oidc.Event["sessionRevoked"] || len(event.Sessions) != 0 || len(a.sessions) != 1 {
+	if event.Type != oidc.Event["sessionRevoked"] || len(event.Sessions) != 0 {
+		a.mu.Unlock()
 		return
 	}
-	for sid := range a.sessions {
-		delete(a.sessions, sid)
-		if a.receiver != nil {
-			a.receiver.Untrack(sid)
-		}
-		if a.rp != nil {
-			_ = a.rp.RemoveSession(sid)
+	var ended []string
+	for sid, sess := range a.sessions {
+		if sessionIsSubject(sess, event.Subject) {
+			delete(a.sessions, sid)
+			ended = append(ended, sid)
 		}
 	}
+	receiver := a.receiver
+	rp := a.rp
+	a.mu.Unlock()
+	// Outside the lock: RemoveSession waits for a refresh in flight.
+	for _, sid := range ended {
+		if receiver != nil {
+			receiver.Untrack(sid)
+		}
+		if rp != nil {
+			_ = rp.RemoveSession(sid)
+		}
+	}
+}
+
+// sessionIsSubject reports whether an event's subject names the person
+// signed in to sess: their sub, or their email address.
+func sessionIsSubject(sess *session, subject map[string]string) bool {
+	if sess == nil || sess.Login == nil {
+		return false
+	}
+	if person := subject["person"]; person != "" && person == sess.Login.Subject {
+		return true
+	}
+	email := strings.ToLower(strings.TrimSpace(subject["email"]))
+	if email == "" {
+		return false
+	}
+	if strings.ToLower(sess.Login.Email) == email {
+		return true
+	}
+	if held, ok := sess.Userinfo["email"].(string); ok && strings.ToLower(held) == email {
+		return true
+	}
+	return false
 }
 
 func (a *app) login(w http.ResponseWriter, r *http.Request) {
@@ -628,7 +661,8 @@ func (a *app) sessionOf(r *http.Request) (string, *session) {
 	if sess.Expires <= float64(time.Now().Unix()) {
 		delete(a.sessions, sid)
 		if a.rp != nil {
-			_ = a.rp.RemoveSession(sid)
+			// Not under a.mu: RemoveSession waits for a refresh in flight.
+			go func(rp *oidc.RelyingParty) { _ = rp.RemoveSession(sid) }(a.rp)
 		}
 		return "", nil
 	}
@@ -823,15 +857,15 @@ func (a *app) userinfo(rp *oidc.RelyingParty, sid string, sess *session) map[str
 		return nil
 	}
 	if rp == nil || sess.Login == nil || sess.Login.Subject == "" || sid == "" {
-		return sess.Userinfo
+		return a.heldUserinfo(sid, sess)
 	}
 	access, err := rp.SessionAccessToken(sid)
 	if err != nil {
-		return sess.Userinfo
+		return a.heldUserinfo(sid, sess)
 	}
 	info, err := rp.UserInfo(access.AccessToken, sess.Login.Subject)
 	if err != nil || info == nil {
-		return sess.Userinfo
+		return a.heldUserinfo(sid, sess)
 	}
 	a.mu.Lock()
 	if current := a.sessions[sid]; current != nil {
@@ -841,6 +875,17 @@ func (a *app) userinfo(rp *oidc.RelyingParty, sid string, sess *session) map[str
 	}
 	a.mu.Unlock()
 	return info
+}
+
+// heldUserinfo is the last UserInfo answer kept for a session, read under
+// a.mu because another request for the same session may be writing it.
+func (a *app) heldUserinfo(sid string, sess *session) map[string]any {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if current := a.sessions[sid]; current != nil {
+		return current.Userinfo
+	}
+	return sess.Userinfo
 }
 
 func displayName(login *oidc.Login, info map[string]any) string {

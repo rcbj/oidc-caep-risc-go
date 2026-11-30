@@ -516,6 +516,10 @@ func (s *providerStub) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		row := map[string]string{"sub": "user-1", "email": "user-1@example.com", "sid": "sid-1", "nonce": params.Get("nonce")}
+		// A login_hint signs that user in, so several users can sign in at once.
+		if hint := params.Get("login_hint"); hint != "" {
+			row["sub"], row["email"], row["sid"] = hint, hint+"@example.com", "sid-"+hint
+		}
 		buf := make([]byte, 16)
 		_, _ = rand.Read(buf)
 		code := base64.RawURLEncoding.EncodeToString(buf)
