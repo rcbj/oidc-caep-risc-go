@@ -37,6 +37,41 @@ func TestPagesCarryThePepNav(t *testing.T) {
 	}
 }
 
+func TestSignedInPageHasTheThreeTabs(t *testing.T) {
+	got := sectionTabs("events")
+	for _, want := range []string{`role="tablist"`, `role="tab"`, `href="/?tab=identity"`, `href="/?tab=events"`, `href="/?tab=pep"`, `aria-selected="true"`} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %s in %s", want, got)
+		}
+	}
+	if strings.Count(got, `aria-selected="true"`) != 1 {
+		t.Fatalf("one tab is current: %s", got)
+	}
+}
+
+func TestVerifyRequiresASession(t *testing.T) {
+	application := &app{sessions: map[string]*session{}, secret: []byte("test-secret")}
+	rec := httptest.NewRecorder()
+	application.route(rec, httptest.NewRequest(http.MethodPost, "/signals/verify", nil))
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/" {
+		t.Fatalf("verify without a session: %d %s", rec.Code, rec.Header().Get("Location"))
+	}
+}
+
+func TestVerificationRowsAreTheSignal(t *testing.T) {
+	application := &app{events: []liveEvent{{Type: "https://schemas.openid.net/secevent/ssf/event-type/verification"}, {Type: "https://schemas.openid.net/secevent/caep/event-type/session-revoked"}}}
+	got := application.eventsPanel("sent")
+	if !strings.Contains(got, `class="log-item"`) || !strings.Contains(got, "verification") {
+		t.Fatalf("the verification event is not a log row: %s", got)
+	}
+	if strings.Count(got, `class="log-item"`) != 1 {
+		t.Fatalf("only the verification event is the signal row: %s", got)
+	}
+	if !strings.Contains(got, "Ask for a verification event") {
+		t.Fatalf("missing the request button: %s", got)
+	}
+}
+
 func TestProtectedPages(t *testing.T) {
 	application := &app{sessions: map[string]*session{}, secret: []byte("test-secret")}
 	for _, path := range []string{"/attribute-protected", "/orders/42"} {

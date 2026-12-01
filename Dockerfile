@@ -15,7 +15,7 @@ WORKDIR /src
 COPY go.mod go.sum ./
 COPY *.go ./
 COPY scripts scripts
-COPY demo/main.go demo/main_test.go demo/pep.go demo/pep_off.go demo/oidc.json demo/
+COPY demo/main.go demo/main_test.go demo/flow_test.go demo/pep.go demo/pep_off.go demo/oidc.json demo/
 COPY demo/public demo/public
 # -race: the TestConcurrency tests (concurrency_test.go, demo/concurrency_test.go)
 # rely on the race detector, with and without the tag.

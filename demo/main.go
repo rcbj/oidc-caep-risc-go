@@ -281,6 +281,10 @@ func (a *app) route(w http.ResponseWriter, r *http.Request) {
 		a.logout(w, r)
 		return
 	}
+	if path == "/signals/verify" && r.Method == http.MethodPost {
+		a.verify(w, r)
+		return
+	}
 	if path == "/attribute-protected" {
 		a.decide(w, r, "read", "attribute-protected", "attr1", false, "")
 		return
@@ -346,7 +350,18 @@ func (a *app) home(w http.ResponseWriter, r *http.Request) {
 			}
 			rows += "<tr><th>" + html.EscapeString(row[0]) + "</th><td>" + html.EscapeString(row[1]) + "</td></tr>"
 		}
-		body := "<h1>Signed in as " + html.EscapeString(who) + "</h1><table class=\"facts\">" + rows + "</table><p><small>" + html.EscapeString(tokenLine) + " The access token and the refresh token stay in this process. This page does not show them.</small></p><p><small>Shared Signals: " + html.EscapeString(a.state()) + "</small></p><form method=\"post\" action=\"/logout\"><button type=\"submit\">Sign out</button></form>"
+		identity := "<table class=\"facts\">" + rows + "</table><p><small>" + html.EscapeString(tokenLine) + " The access token and the refresh token stay in this process. This page does not show them.</small></p><form method=\"post\" action=\"/logout\"><button type=\"submit\">Sign out</button></form>"
+		tab := r.URL.Query().Get("tab")
+		if tab != "events" && tab != "pep" {
+			tab = "identity"
+		}
+		content := identity
+		if tab == "events" {
+			content = a.eventsPanel(r.URL.Query().Get("verify"))
+		} else if tab == "pep" {
+			content = policyPanel(pepStatusOf(rp))
+		}
+		body := "<h1>Signed in as " + html.EscapeString(who) + "</h1>" + sectionTabs(tab) + "<div role=\"tabpanel\" id=\"panel\">" + content + "</div>"
 		a.send(w, 200, pageAccount("Signed in", body, who), "text/html; charset=utf-8", nil)
 		return
 	}
@@ -719,6 +734,132 @@ func message(heading, problem, link string) string {
 		return "<h1>Something went wrong</h1>"
 	}
 	return out.String()
+}
+
+func sectionTabs(active string) string {
+	return `<nav class="page-tabs" role="tablist" aria-label="Sections">` +
+		tabLink("identity", "Identity", active) +
+		tabLink("events", "CAEP &amp; RISC events", active) +
+		tabLink("pep", "Policy enforcement", active) +
+		`</nav>`
+}
+
+func tabLink(id, label, active string) string {
+	selected := "false"
+	current := ""
+	if id == active {
+		selected = "true"
+		current = ` aria-current="page"`
+	}
+	return `<a class="page-tab" role="tab" href="/?tab=` + id + `" aria-selected="` + selected + `"` + current + `>` + label + `</a>`
+}
+
+// eventsPanel is the CAEP and RISC tab: the stream, the verification
+// request, and the events this process has accepted. A verification row is
+// the signal the transmitter sent back, not the acknowledgement of the ask.
+func (a *app) eventsPanel(verify string) string {
+	a.mu.Lock()
+	events := append([]liveEvent{}, a.events...)
+	a.mu.Unlock()
+	notice := ""
+	switch verify {
+	case "sent":
+		notice = `<p class="notice">A verification event was requested; it appears below when the transmitter sends it.</p>`
+	case "refused":
+		notice = `<p class="problem">The transmitter refused the verification request.</p>`
+	}
+	items := ""
+	for i := len(events) - 1; i >= 0; i-- {
+		event := events[i]
+		class := ""
+		if strings.Contains(strings.ToLower(event.Type), "verification") {
+			class = ` class="log-item"`
+		}
+		items += "<li" + class + "><p>" + html.EscapeString(event.Type) + "</p></li>"
+	}
+	if items == "" {
+		items = `<li class="empty">No CAEP or RISC event yet.</li>`
+	}
+	return notice + "<p><small>Shared Signals: " + html.EscapeString(a.state()) + "</small></p>" +
+		`<form id="verify-form" method="post" action="/signals/verify"><button type="submit">Ask for a verification event</button></form>` +
+		`<ul class="log" id="log">` + items + `</ul>`
+}
+
+// verify asks the transmitter for a verification event and waits briefly for
+// the receiver to accept it, so the events tab that answers the redirect
+// already shows the row.
+func (a *app) verify(w http.ResponseWriter, r *http.Request) {
+	if _, sess := a.sessionOf(r); sess == nil {
+		a.redirect(w, http.StatusSeeOther, "/", nil)
+		return
+	}
+	a.mu.Lock()
+	before := verificationCount(a.events)
+	receiver := a.receiver
+	a.mu.Unlock()
+	outcome := "refused"
+	if receiver != nil {
+		if err := receiver.Verify(fmt.Sprintf("demo-%d", time.Now().UnixNano())); err != nil {
+			fmt.Fprintf(os.Stderr, "ssf: verification request refused: %v\n", err)
+		} else {
+			outcome = "sent"
+		}
+	}
+	if outcome == "sent" {
+		deadline := time.Now().Add(20 * time.Second)
+		for time.Now().Before(deadline) {
+			a.mu.Lock()
+			got := verificationCount(a.events)
+			a.mu.Unlock()
+			if got > before {
+				break
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+	a.redirect(w, http.StatusSeeOther, "/?tab=events&verify="+outcome, nil)
+}
+
+func verificationCount(events []liveEvent) int {
+	count := 0
+	for _, event := range events {
+		if strings.Contains(strings.ToLower(event.Type), "verification") {
+			count++
+		}
+	}
+	return count
+}
+
+// policyPanel draws the decision counts the embedded PEP is keeping. The
+// same numbers are on /live-status. With no PEP there is nothing to count.
+func policyPanel(status any) string {
+	if status == nil {
+		return "<h2>Policy enforcement</h2><p>No policy enforcement point is configured.</p>"
+	}
+	raw, err := json.Marshal(status)
+	if err != nil {
+		return "<h2>Policy enforcement</h2><p>The policy enforcement point did not report its status.</p>"
+	}
+	var doc map[string]any
+	if json.Unmarshal(raw, &doc) != nil {
+		return "<h2>Policy enforcement</h2><p>The policy enforcement point did not report its status.</p>"
+	}
+	rows := ""
+	for _, key := range []string{"Name", "Mode", "HoldsPolicy", "PolicyCount", "Decisions", "Allowed", "Refused"} {
+		rows += "<tr><th>" + html.EscapeString(key) + "</th><td>" + html.EscapeString(factText(doc[key])) + "</td></tr>"
+	}
+	return `<h2>Policy enforcement</h2><table class="facts">` + rows + `</table><p><small>These counts are the decisions this process has asked for.</small></p>`
+}
+
+func factText(value any) string {
+	number, ok := value.(float64)
+	if ok && number == float64(int64(number)) {
+		return fmt.Sprintf("%d", int64(number))
+	}
+	if value == nil {
+		return ""
+	}
+	return fmt.Sprint(value)
 }
 
 func page(title, body string) string {
