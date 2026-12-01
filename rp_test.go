@@ -27,7 +27,7 @@ import (
 )
 
 const (
-	testClient = "oidc-caep-risc-demo"
+	testClient = "oidc-caep-risc-go-demo"
 	testSecret = "test-secret"
 	testScopes = "openid profile email offline_access ssf.read ssf.manage"
 )
