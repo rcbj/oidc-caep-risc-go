@@ -47,6 +47,21 @@ func TestSignedInPageHasTheThreeTabs(t *testing.T) {
 	if strings.Count(got, `aria-selected="true"`) != 1 {
 		t.Fatalf("one tab is current: %s", got)
 	}
+	none := policyFragment(nil)
+	if none != "<h2>Policy enforcement</h2><p>No policy enforcement point is configured.</p>" {
+		t.Fatal(none)
+	}
+	panel := policyFragment(map[string]any{
+		"Mode": "local", "Name": "pep", "Decisions": 3, "Allowed": 2, "Refused": 1, "PolicyCount": 1,
+	})
+	for _, id := range []string{`id="pep-decisions"`, `id="pep-cached-policy"`, `id="pep-the-pep"`, `id="pep-control-plane"`} {
+		if !strings.Contains(panel, id) {
+			t.Fatalf("missing %s in %s", id, panel)
+		}
+	}
+	if !strings.Contains(panel, "<th>Decisions</th><td>3</td>") || !strings.Contains(panel, "<th>Allowed</th><td>2</td>") || !strings.Contains(panel, "<th>Denied</th><td>1</td>") {
+		t.Fatal(panel)
+	}
 }
 
 func TestVerifyRequiresASession(t *testing.T) {

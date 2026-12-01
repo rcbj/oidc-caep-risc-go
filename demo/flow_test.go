@@ -200,10 +200,13 @@ func requireCounts(t *testing.T, body string, decisions, allowed, refused int) {
 	for _, part := range []string{
 		"<th>Decisions</th><td>" + fmt.Sprint(decisions) + "</td>",
 		"<th>Allowed</th><td>" + fmt.Sprint(allowed) + "</td>",
-		"<th>Refused</th><td>" + fmt.Sprint(refused) + "</td>",
-		"<th>HoldsPolicy</th><td>true</td>",
-		"<th>PolicyCount</th><td>1</td>",
+		"<th>Denied</th><td>" + fmt.Sprint(refused) + "</td>",
+		"<th>Policies held</th><td>1</td>",
 		"<th>Name</th><td>pep-oidc-go</td>",
+		`id="pep-decisions"`,
+		`id="pep-cached-policy"`,
+		`id="pep-the-pep"`,
+		`id="pep-control-plane"`,
 	} {
 		if !strings.Contains(body, part) {
 			t.Fatalf("missing %q in %s", part, body)

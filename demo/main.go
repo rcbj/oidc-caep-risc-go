@@ -830,9 +830,13 @@ func verificationCount(events []liveEvent) int {
 	return count
 }
 
-// policyPanel draws the decision counts the embedded PEP is keeping. The
-// same numbers are on /live-status. With no PEP there is nothing to count.
+// policyPanel is the Policy enforcement tab. status is pep.Status (its JSON
+// names are the field names). Nil means no PEP is configured.
 func policyPanel(status any) string {
+	return policyFragment(status)
+}
+
+func policyFragment(status any) string {
 	if status == nil {
 		return "<h2>Policy enforcement</h2><p>No policy enforcement point is configured.</p>"
 	}
@@ -844,22 +848,153 @@ func policyPanel(status any) string {
 	if json.Unmarshal(raw, &doc) != nil {
 		return "<h2>Policy enforcement</h2><p>The policy enforcement point did not report its status.</p>"
 	}
-	rows := ""
-	for _, key := range []string{"Name", "Mode", "HoldsPolicy", "PolicyCount", "Decisions", "Allowed", "Refused"} {
-		rows += "<tr><th>" + html.EscapeString(key) + "</th><td>" + html.EscapeString(factText(doc[key])) + "</td></tr>"
+	local := false
+	if mode, ok := doc["Mode"].(string); ok && mode == "local" {
+		local = true
 	}
-	return `<h2>Policy enforcement</h2><table class="facts">` + rows + `</table><p><small>These counts are the decisions this process has asked for.</small></p>`
+	decisions := pepRow("Decisions", pepText(doc["Decisions"])) +
+		pepRow("Allowed", pepText(doc["Allowed"])) +
+		pepRow("Denied", pepText(doc["Refused"])) +
+		pepRow("Unavailable (no decision; refused)", pepText(doc["Unavailable"])) +
+		pepRow("Stopped by an obligation", pepText(doc["Undischargeable"])) +
+		pepRow("Mean time per decision", pepMicros(doc["MeanDecisionMicros"])) +
+		pepRow("Slowest decision", pepMicros(doc["MaxDecisionMicros"]))
+	if !local {
+		decisions += pepRow("Permit cache", pepText(doc["PermitCacheEntries"])+" held, "+pepText(doc["PermitCacheHits"])+" answered from it")
+	}
+	held := "— (central mode: iya-sts decides)"
+	if local {
+		held = pepText(doc["PolicyCount"])
+	}
+	policy := pepRow("Policies held", held) +
+		pepRow("Last policy update", pepWhen(doc["SincePolicyUpdate"], true)) +
+		pepRow("Last pull (changed or not)", pepWhen(doc["SinceLastPull"], true)) +
+		pepRow("Next scheduled pull", pepWhen(doc["UntilNextPull"], false)) +
+		pepRow("Pulls", pepText(doc["Pulls"])+" ("+pepText(doc["PullsChanged"])+" brought changes, "+pepText(doc["PullFailures"])+" failed)") +
+		pepRow("Policy-change events", pepText(doc["EventsReceived"])+" acted on, "+pepText(doc["EventsIgnored"])+" for another PEP; last "+pepWhen(doc["SinceLastEvent"], true)) +
+		pepRow("Catalogue claims sent", pepText(doc["CatalogueSubjectProperties"]))
+	if local {
+		policy += pepRow("Policy set version", pepText(doc["SyncToken"]))
+	}
+	policy += pepRow("Catalogue version", pepText(doc["CatalogueToken"]))
+	up := strings.TrimPrefix(pepWhen(doc["Uptime"], false), "in ")
+	thePEP := pepRow("Name", pepText(doc["Name"])) +
+		pepRow("Mode", pepText(doc["Mode"])) +
+		pepRow("Application", pepText(doc["Application"])) +
+		pepRow("iya-sts", pepText(doc["PDPURL"])) +
+		pepRow("Registered", pepText(doc["Registered"])) +
+		pepRow("Running", pepText(doc["Running"])+" (up "+up+")") +
+		pepRow("Policy-change events on the stream", pepText(doc["EventStream"])) +
+		pepRow("Protocol version", pepText(doc["ProtocolVersion"])) +
+		pepRow("Key thumbprint", pepText(doc["KeyThumbprint"]))
+	control := pepRow("Heartbeats", pepText(doc["Heartbeats"])+" ("+pepText(doc["HeartbeatFailures"])+" failed)") +
+		pepRow("Last heartbeat", pepWhen(doc["SinceLastHeartbeat"], true)) +
+		pepRow("Next heartbeat", pepWhen(doc["UntilNextHeartbeat"], false)) +
+		pepRow("Registrations", pepText(doc["Registrations"])) +
+		pepRow("Decision records", pepText(doc["RecordsQueued"])+" queued, "+pepText(doc["RecordsShipped"])+" sent, "+pepText(doc["RecordsDropped"])+" dropped")
+	out := "<h2>Policy enforcement</h2>"
+	if text, ok := doc["LastError"].(string); ok && text != "" {
+		out += `<details class="card pane" id="pep-problems" open><summary><h2>Problems</h2></summary><p class="problem">` + html.EscapeString(text) + `</p></details>`
+	}
+	out += pepPane("pep-decisions", "Decisions", decisions)
+	out += pepPane("pep-cached-policy", "Cached policy", policy)
+	out += pepPane("pep-the-pep", "The PEP", thePEP)
+	out += pepPane("pep-control-plane", "Control plane", control)
+	return out
 }
 
-func factText(value any) string {
-	number, ok := value.(float64)
-	if ok && number == float64(int64(number)) {
-		return fmt.Sprintf("%d", int64(number))
+func pepPane(id, title, rows string) string {
+	return `<details class="card pane" id="` + id + `" open><summary><h2>` + html.EscapeString(title) + `</h2></summary><table class="facts">` + rows + `</table></details>`
+}
+
+func pepRow(label, value string) string {
+	return "<tr><th>" + html.EscapeString(label) + "</th><td>" + html.EscapeString(value) + "</td></tr>"
+}
+
+func pepText(value any) string {
+	switch v := value.(type) {
+	case nil:
+		return "—"
+	case string:
+		if v == "" {
+			return "—"
+		}
+		return v
+	case bool:
+		if v {
+			return "yes"
+		}
+		return "no"
+	case float64:
+		if v == float64(int64(v)) {
+			return fmt.Sprintf("%d", int64(v))
+		}
+		return fmt.Sprint(v)
+	case int:
+		return fmt.Sprintf("%d", v)
+	case int64:
+		return fmt.Sprintf("%d", v)
+	case json.Number:
+		return v.String()
+	default:
+		return fmt.Sprint(v)
 	}
-	if value == nil {
-		return ""
+}
+
+func pepNumber(value any) (int64, bool) {
+	switch n := value.(type) {
+	case float64:
+		return int64(n), true
+	case int:
+		return int64(n), true
+	case int64:
+		return n, true
+	case json.Number:
+		i, err := n.Int64()
+		if err != nil {
+			return 0, false
+		}
+		return i, true
+	default:
+		return 0, false
 	}
-	return fmt.Sprint(value)
+}
+
+func pepWhen(value any, ago bool) string {
+	n, ok := pepNumber(value)
+	if !ok {
+		return "—"
+	}
+	seconds := n / 1000
+	if seconds == 0 {
+		if ago {
+			return "just now"
+		}
+		return "now"
+	}
+	var text string
+	if seconds < 120 {
+		text = fmt.Sprintf("%d s", seconds)
+	} else if seconds < 7200 {
+		text = fmt.Sprintf("%d min %d s", seconds/60, seconds%60)
+	} else {
+		text = fmt.Sprintf("%d h %d min", seconds/3600, (seconds%3600)/60)
+	}
+	if ago {
+		return text + " ago"
+	}
+	return "in " + text
+}
+
+func pepMicros(value any) string {
+	n, ok := pepNumber(value)
+	if !ok {
+		return "—"
+	}
+	if n >= 1000 {
+		return fmt.Sprintf("%.1f ms", float64(n)/1000)
+	}
+	return fmt.Sprintf("%d µs", n)
 }
 
 func page(title, body string) string {
