@@ -176,6 +176,8 @@ The PEP's service account has no password and is a member of `remote-peps`. Its 
 
 ## The demo
 
+The signed-in home page has three tabs: **Identity**, **CAEP & RISC events**, and **Policy enforcement**. On the events tab the button is **Ask for a verification event**. The policy tab is four collapsible panes: Decisions (how many, allowed, denied, unavailable, stopped by an obligation, and the mean and slowest time), Cached policy, The PEP, and Control plane. Denied counts refusals. With no PEP configured the tab says there is no policy enforcement point.
+
 The demo image is built with `-tags iyapep`. When `demo/oidc.json` has a `pep` section, the demo asks the PEP before it serves two pages:
 
 - `GET /orders/<id>` is `read` on an `order` (any other method is `write`, which the demo's policy denies). The demo's policy permits it when the sign-in carried an `acr`.
