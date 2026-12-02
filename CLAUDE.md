@@ -15,7 +15,8 @@ Go 1.27. Cryptography is the standard library.
 | package `oidc` | The library. `FromFile`, `Authorize`, `Complete`. |
 | `*_test.go` | `go test ./...`. A stub provider and a stub transmitter. No live iya-sts. `trust_chain_test.go`: the install script writes the whole chain to `tlsCa`'s path; the library trusts an HTTPS provider through that file, checks the host name, and refuses a forged leaf before the real CAs. |
 | `demo` | `demo/main.go` and `demo/public/`. Config is `demo/oidc.json`. Message pages (errors, a failed sign-in) go through `message()`, an `html/template`, never string concatenation; `demo/main_test.go` checks it escapes the problem text. |
-| `scripts` | `configure_iya_sts.py` registers the confidential client (with `oauthIdTokenSignedResponseAlg` RS256, matching the default allow-list) and writes the listener CA trust chain to the file `tlsCa` names. `trust_chain.py` holds `save_trust_chain()` and refreshes that file. `live_iya_sts.py` is the live sign-in, separate from the unit suite. |
+| `scripts` | `configure_iya_sts.py` registers the confidential client (with `oauthIdTokenSignedResponseAlg` RS256, matching the default allow-list) and writes the listener CA trust chain to the file `tlsCa` names. `--pep` (bare means local) also registers the embedded PEP; the certificate CN is the service account's name. `trust_chain.py` holds `save_trust_chain()` and refreshes that file. `live_iya_sts.py` is the live sign-in, separate from the unit suite. |
+| `docs/remote-pep.md` | How to configure and call the embedded PEP. |
 | `Dockerfile`, `docker-compose.yml` | The demo image. Compose uses host networking. |
 
 ## Usage
@@ -37,6 +38,8 @@ DPoP is `dpop.go`: an ES256 key (generated in memory, or `dpopKey`), proofs on P
 
 The session cache is `sessions.go`: `CompleteSession`, `SessionAccessToken` (refresh at 30 s or less left; a failed refresh deletes the entry, error code `session`), `RemoveSession`, a replaceable `SessionStore`. The demo uses it, and its receiver passes `Client: rp`.
 
+A `pep` section is off unless present (`pep.go`, `docs/remote-pep.md`). **The PEP is compiled only with the build tag `iyapep`**: `pep.go` and `demo/pep.go` carry it, `pep_off.go` and `demo/pep_off.go` are the build without it (a `pep` section is refused at load, naming the tag), and `pep_hook.go` is all the rest of the library sees of the PEP, so no other file imports `iya-pep-go`. A new use of the PEP goes through `embeddedPEP` in `pep_hook.go`, or `go list -deps .` without the tag starts naming iya-pep-go. `Create` builds `github.com/rcbj/iya-pep-go` and calls `Start`. `Decide` with no section is Unavailable, HTTP 403, never a Permit and never an error. The assertion key is refused when its RFC 7638 thumbprint (`PEMThumbprint`) matches the relying-party key or the DPoP key. This library has no Shared Signals TLS client key. The receiver adds `pep-policies-changed` when the PEP wants events, PATCHes a reused stream, and Add Subject / Remove Subject are on unless `ssf.addSubjects` is false. The demo's `/attribute-protected` and `/orders/{id}` ask the PEP. `go.mod` pins the module to one commit; the test stage runs `go test ./...` without the tag and with `-tags iyapep`, the demo stage builds with the tag, and the PEP tests do not skip.
+
 The stub provider in `rp_test.go` has a knob per rule (`dpopAlgs`, `asNonce`, `rsNonce`, `acr`, `noTyp`, `noAtHash`, `iatAhead`, `expiresIn`, `forceType`, `refreshFails`, `requirePAR`, `idAlgs`) and verifies DPoP proofs; `profile_test.go` holds the tests for each point. The stub transmitter checks DPoP when `dpopToken` is set.
 
 ## Tests
@@ -45,7 +48,7 @@ The stub provider in `rp_test.go` has a knob per rule (`dpopAlgs`, `asNonce`, `r
 docker build --target test .
 ```
 
-The `test` stage runs `go test ./...` in `golang:1.27-bookworm`. GitHub Actions uses that command. Do not run the Go toolchain on the host. The demo image does not run the suite.
+The `test` stage runs `go test ./...` and `go test -tags iyapep ./...` in `golang:1.27-bookworm`. GitHub Actions uses that command. Do not run the Go toolchain on the host. The demo image does not run the suite.
 
 The stub tests do not start iya-sts. `python3 scripts/live_iya_sts.py` does. It starts iya-sts when `IYA_STS_URL` is unset, copies this checkout to a scratch build context without `demo/generated`, builds the demo image from it as a fresh clone would be, runs the install script against that copy (which writes the `tlsCa` chain), builds the image again (which bakes the chain in), checks the image's `/app/demo/generated/idp-ca.pem` equals the saved chain, starts the demo with no CA mount and `TLS_CA_REFRESH=0` (only the client secret is mounted), signs in, and requires a credential-change event and a session-revoked event on `GET /live-status`. The second event ends the local session. It never binds port 3000 or 8081. Secrets reach `docker run` as `-e NAME`, never `-e NAME=value`. The nightly workflow runs the unit suite and this script. `.github/workflows/nightly.yml` runs at 07:18 UTC (`18 7 * * *`) and on `workflow_dispatch`. `IYA_STS_IMAGE` starts a fresh container from an image already built; without it or `IYA_STS_URL` the script clones and builds iya-sts `main`. `LIVE_STS_PORT` defaults to 18559 and `LIVE_DEMO_PORT` to 18659; the script refuses 3000, 8081, and 18481 through 18495. Registration runs `scripts/configure_iya_sts.py` with the host's stdlib python3, never Go. Always use a fresh iya-sts: a second registration of the same client fails.
 

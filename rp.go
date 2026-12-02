@@ -91,14 +91,22 @@ type tokenResponse struct {
 
 // RelyingParty is a confidential OpenID Connect client.
 type RelyingParty struct {
-	config       map[string]any
-	metadata     map[string]any
-	key          any
-	algs         []string
-	dpop         *dpopKey
-	mu           sync.Mutex
-	jwks         []map[string]any
-	jwksSet      bool
+	config   map[string]any
+	metadata map[string]any
+	key      any
+	algs     []string
+	dpop     *dpopKey
+	mu       sync.Mutex
+	// jwksMu makes the key set's fetch single-flight: it guards jwks,
+	// jwksSet and jwksGen, and is held across the fetch, so a burst of
+	// verifications with an unknown kid fetches the set once.
+	jwksMu  sync.Mutex
+	jwks    []map[string]any
+	jwksSet bool
+	jwksGen uint64
+	// ccMu makes the client-credentials grant single-flight: it is held
+	// across the grant, and a caller that waited finds the token cached.
+	ccMu         sync.Mutex
 	usedCodes    map[string]float64
 	ccScope      string
 	ccToken      Access
@@ -107,6 +115,7 @@ type RelyingParty struct {
 	nonces       map[string]string
 	store        SessionStore
 	sessionLocks map[string]*sessionLock
+	embedded     embeddedPEP
 }
 
 func (rp *RelyingParty) Config() map[string]any   { return rp.config }
@@ -206,12 +215,23 @@ func Create(config map[string]any) (*RelyingParty, error) {
 	if err != nil {
 		return nil, err
 	}
+	embedded, err := buildEmbedded(config, metadata, dpop)
+	if err != nil {
+		return nil, err
+	}
+	if embedded != nil {
+		if err := embedded.Start(); err != nil {
+			embedded.Close()
+			return nil, err
+		}
+	}
 	return &RelyingParty{
 		config:       config,
 		metadata:     metadata,
 		key:          key,
 		algs:         algs,
 		dpop:         dpop,
+		embedded:     embedded,
 		usedCodes:    map[string]float64{},
 		nonces:       map[string]string{},
 		store:        NewMemorySessionStore(),
@@ -478,14 +498,15 @@ func (rp *RelyingParty) ClientCredentials(scope string) (Access, error) {
 	if scope == "" {
 		scope = "ssf.manage"
 	}
-	now := nowSec()
-	rp.mu.Lock()
-	if rp.ccSet && rp.ccScope == scope && rp.ccUntil > now {
-		token := rp.ccToken
-		rp.mu.Unlock()
+	if token, ok := rp.cachedClientToken(scope); ok {
 		return token, nil
 	}
-	rp.mu.Unlock()
+	rp.ccMu.Lock()
+	defer rp.ccMu.Unlock()
+	if token, ok := rp.cachedClientToken(scope); ok {
+		return token, nil
+	}
+	now := nowSec()
 	tokens, err := rp.token(map[string]string{"grant_type": "client_credentials", "scope": scope}, []string{"grant_type", "scope"})
 	if err != nil {
 		return Access{}, err
@@ -502,6 +523,15 @@ func (rp *RelyingParty) ClientCredentials(scope string) (Access, error) {
 	rp.ccSet = true
 	rp.mu.Unlock()
 	return token, nil
+}
+
+func (rp *RelyingParty) cachedClientToken(scope string) (Access, bool) {
+	rp.mu.Lock()
+	defer rp.mu.Unlock()
+	if rp.ccSet && rp.ccScope == scope && rp.ccUntil > nowSec() {
+		return rp.ccToken, true
+	}
+	return Access{}, false
 }
 
 // UserInfo calls UserInfo and checks that sub is expectedSub.
@@ -582,7 +612,7 @@ func (rp *RelyingParty) EndSessionURL(opts EndSessionOptions) string {
 }
 
 func (rp *RelyingParty) idToken(token string, extra tokenChecks) (map[string]any, error) {
-	checks := rp.checks(extra)
+	checks, generation := rp.checksAt(extra)
 	claims, err := ValidateIDToken(token, checks)
 	if err == nil {
 		return claims, nil
@@ -591,10 +621,7 @@ func (rp *RelyingParty) idToken(token string, extra tokenChecks) (map[string]any
 	if !ok || oe.Code != "signature" {
 		return nil, err
 	}
-	rp.mu.Lock()
-	rp.jwksSet = false
-	rp.mu.Unlock()
-	keys, keyErr := rp.keys(true)
+	keys, keyErr := rp.refetchKeys(generation)
 	if keyErr != nil {
 		return nil, err
 	}
@@ -603,6 +630,12 @@ func (rp *RelyingParty) idToken(token string, extra tokenChecks) (map[string]any
 }
 
 func (rp *RelyingParty) checks(extra tokenChecks) tokenChecks {
+	checks, _ := rp.checksAt(extra)
+	return checks
+}
+
+// checksAt is checks, and the generation of the key set it carries.
+func (rp *RelyingParty) checksAt(extra tokenChecks) (tokenChecks, uint64) {
 	checks := extra
 	checks.Issuer = sprint(rp.metadata["issuer"])
 	checks.ClientID = sprint(rp.config["clientId"])
@@ -626,30 +659,45 @@ func (rp *RelyingParty) checks(extra tokenChecks) tokenChecks {
 		checks.RequireTyp = true
 		checks.RequireAtHash = true
 	}
-	keys, err := rp.keys(false)
+	keys, generation, err := rp.keys()
 	if err == nil {
 		checks.JWKS = keys
 	}
-	return checks
+	return checks, generation
 }
 
-func (rp *RelyingParty) keys(force bool) ([]map[string]any, error) {
-	rp.mu.Lock()
-	if !force && rp.jwksSet {
-		keys := rp.jwks
-		rp.mu.Unlock()
-		return keys, nil
+// keys is the provider's key set, fetched once and then kept.
+func (rp *RelyingParty) keys() ([]map[string]any, uint64, error) {
+	rp.jwksMu.Lock()
+	defer rp.jwksMu.Unlock()
+	if rp.jwksSet {
+		return rp.jwks, rp.jwksGen, nil
 	}
-	rp.mu.Unlock()
+	return rp.fetchKeysLocked()
+}
+
+// refetchKeys fetches the key set again after a signature failed against
+// the set of generation seen. When another caller has refetched since, its
+// set is used and nothing is fetched: one refetch serves the whole burst.
+func (rp *RelyingParty) refetchKeys(seen uint64) ([]map[string]any, error) {
+	rp.jwksMu.Lock()
+	defer rp.jwksMu.Unlock()
+	if rp.jwksSet && rp.jwksGen != seen {
+		return rp.jwks, nil
+	}
+	keys, _, err := rp.fetchKeysLocked()
+	return keys, err
+}
+
+func (rp *RelyingParty) fetchKeysLocked() ([]map[string]any, uint64, error) {
 	fetched, err := FetchJWKS(sprint(rp.metadata["jwks_uri"]), rp.TLS())
 	if err != nil {
-		return nil, err
+		return nil, rp.jwksGen, err
 	}
-	rp.mu.Lock()
 	rp.jwks = fetched
 	rp.jwksSet = true
-	rp.mu.Unlock()
-	return fetched, nil
+	rp.jwksGen++
+	return fetched, rp.jwksGen, nil
 }
 
 func (rp *RelyingParty) token(body map[string]string, order []string) (tokenResponse, error) {

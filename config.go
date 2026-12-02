@@ -262,6 +262,18 @@ func applySettings(cfg map[string]any) error {
 			cfg["acrValues"] = strings.Join(values, " ")
 		}
 	}
+	if v, ok := cfg["pep"]; ok && v != nil {
+		if _, isMap := asMap(v); !isMap {
+			return errCode("config", "pep must be an object")
+		}
+	}
+	if doc, ok := asMap(cfg["ssf"]); ok {
+		if v, present := doc["addSubjects"]; present {
+			if _, isBool := v.(bool); !isBool {
+				return errCode("config", "ssf.addSubjects must be true or false")
+			}
+		}
+	}
 	return nil
 }
 
@@ -407,6 +419,18 @@ func ResolveConfig(raw map[string]any, baseDir string) (map[string]any, error) {
 	}
 	tlsCA, hasCA := readTrust(raw["tlsCa"], baseDir)
 	post := strings.TrimSpace(firstString(raw, "postLogoutRedirectUri", "post_logout_redirect_uri"))
+	var addSubjects any
+	addSubjectsSet := false
+	if doc, ok := asMap(raw["ssf"]); ok {
+		if v, present := doc["addSubjects"]; present {
+			b, isBool := v.(bool)
+			if !isBool {
+				return nil, errCode("config", "ssf.addSubjects must be true or false")
+			}
+			addSubjects = b
+			addSubjectsSet = true
+		}
+	}
 	var ssf map[string]any
 	if signals {
 		if doc, ok := asMap(raw["ssf"]); ok && doc["transmitter"] != nil && strings.TrimSpace(sprint(doc["transmitter"])) != "" {
@@ -417,6 +441,9 @@ func ResolveConfig(raw map[string]any, baseDir string) (map[string]any, error) {
 			ssf = map[string]any{"transmitter": transmitter}
 			if truthy(doc["pollIntervalMs"]) {
 				ssf["pollIntervalMs"] = doc["pollIntervalMs"]
+			}
+			if addSubjectsSet {
+				ssf["addSubjects"] = addSubjects
 			}
 		}
 	}
@@ -469,6 +496,17 @@ func ResolveConfig(raw map[string]any, baseDir string) (map[string]any, error) {
 	}
 	if ssf != nil {
 		out["ssf"] = ssf
+	}
+	if v, ok := raw["pep"]; ok && v != nil {
+		section, isMap := asMap(v)
+		if !isMap {
+			return nil, errCode("config", "pep must be an object")
+		}
+		copied := make(map[string]any, len(section))
+		for key, item := range section {
+			copied[key] = item
+		}
+		out["pep"] = copied
 	}
 	if err := applySettings(out); err != nil {
 		return nil, err

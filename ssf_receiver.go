@@ -81,6 +81,11 @@ type SignalsReceiver struct {
 	maxEvents       int
 	log             Logger
 	index           *SessionIndex
+	subjectsOn      bool
+
+	added     map[string]bool
+	addedMu   sync.Mutex
+	pepStream *string
 
 	mu       sync.Mutex
 	config   map[string]any
@@ -109,6 +114,9 @@ func NewSignalsReceiver(transmitter string, onEnd func([]string, SignalEvent), o
 	} else {
 		events = append([]string(nil), events...)
 	}
+	if wantsEvents(opts.Client) && !containsString(events, policiesChangedEvent) {
+		events = append(events, policiesChangedEvent)
+	}
 	endOn := opts.EndOn
 	if len(endOn) == 0 {
 		endOn = append([]string(nil), DefaultEndingEvents...)
@@ -135,7 +143,7 @@ func NewSignalsReceiver(transmitter string, onEnd func([]string, SignalEvent), o
 	if index == nil {
 		index = NewSessionIndex(0)
 	}
-	return &SignalsReceiver{
+	receiver := &SignalsReceiver{
 		transmitter:     strings.TrimRight(transmitter, "/"),
 		onEnd:           onEnd,
 		tls:             opts.TLS,
@@ -149,21 +157,56 @@ func NewSignalsReceiver(transmitter string, onEnd func([]string, SignalEvent), o
 		maxEvents:       maxEvents,
 		log:             log,
 		index:           index,
+		subjectsOn:      subjectsOn(opts.Client),
+		added:           map[string]bool{},
 		errs:            map[string]map[string]string{},
 		handlers:        map[string][]func(SignalEvent){},
-	}, nil
+	}
+	if wantsEvents(opts.Client) {
+		receiver.On(policiesChangedEvent, receiver.policyEvent)
+	}
+	return receiver, nil
 }
 
-// Stream is the stream the receiver is polling, once started.
+// Stream is a copy of the stream the receiver is polling, once started.
 func (r *SignalsReceiver) Stream() map[string]any {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.stream
+	if r.stream == nil {
+		return nil
+	}
+	copied := make(map[string]any, len(r.stream))
+	for key, value := range r.stream {
+		copied[key] = value
+	}
+	return copied
 }
 
-func (r *SignalsReceiver) Track(session map[string]any) { r.index.Add(session) }
+func (r *SignalsReceiver) Track(session map[string]any) {
+	previous := r.index.Add(session)
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			r.log.Warn(fmt.Sprintf("ssf: Add Subject failed: %v", recovered))
+		}
+	}()
+	if previous != nil {
+		r.subjectGone(previous)
+	}
+	r.subjectAdded(session)
+}
 
-func (r *SignalsReceiver) Untrack(localID string) { r.index.Remove(localID) }
+func (r *SignalsReceiver) Untrack(localID string) {
+	gone := r.index.Remove(localID)
+	if gone == nil {
+		return
+	}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			r.log.Warn(fmt.Sprintf("ssf: Remove Subject failed: %v", recovered))
+		}
+	}()
+	r.subjectGone(gone)
+}
 
 func (r *SignalsReceiver) On(eventType string, handler func(SignalEvent)) *SignalsReceiver {
 	r.mu.Lock()
@@ -278,7 +321,9 @@ func (r *SignalsReceiver) jwks(force bool) ([]map[string]any, error) {
 }
 
 func (r *SignalsReceiver) ensureStream() (map[string]any, error) {
+	r.mu.Lock()
 	endpoint := sprint(r.config["configuration_endpoint"])
+	r.mu.Unlock()
 	status, parsed, _, err := r.call("GET", endpoint, nil)
 	if err != nil {
 		return nil, err
@@ -299,7 +344,7 @@ func (r *SignalsReceiver) ensureStream() (map[string]any, error) {
 			}
 			delivery, _ := asMap(stream["delivery"])
 			if sprint(delivery["method"]) == pollMethod && sprint(stream["stream_id"]) != "" {
-				return stream, nil
+				return r.withRequestedEvents(stream, endpoint)
 			}
 		}
 	} else if status != 404 {
@@ -361,6 +406,12 @@ func (r *SignalsReceiver) Start() error {
 	done := r.done
 	stop := r.stop
 	r.mu.Unlock()
+	r.rememberPepStream(stream)
+	r.reportPep(r.pepStreamCopy())
+	r.applicationAdded()
+	for _, session := range r.index.Live() {
+		r.subjectAdded(session)
+	}
 	go func() {
 		defer close(done)
 		r.loop(stop)
@@ -383,6 +434,8 @@ func (r *SignalsReceiver) Stop() {
 		}
 	}
 	r.mu.Unlock()
+	down := pepStreamDown
+	r.reportPep(&down)
 	if done == nil {
 		return
 	}
@@ -454,8 +507,15 @@ func (r *SignalsReceiver) PollOnce() (bool, error) {
 	r.mu.Unlock()
 	<-f.done
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	return f.result, f.err
+	result, err := f.result, f.err
+	r.mu.Unlock()
+	if err != nil {
+		down := pepStreamDown
+		r.reportPep(&down)
+		return false, err
+	}
+	r.reportPep(r.pepStreamCopy())
+	return result, nil
 }
 
 func (r *SignalsReceiver) pollNow() (bool, error) {
@@ -674,7 +734,7 @@ func (r *SignalsReceiver) handle(jti, token string) error {
 			}()
 			if event.Ended {
 				for _, localID := range sessions {
-					r.index.Remove(localID)
+					r.Untrack(localID)
 					if r.client != nil {
 						if err := r.client.RemoveSession(localID); err != nil {
 							r.log.Warn("ssf: the session cache entry for an ended session was not removed: " + err.Error())
@@ -753,4 +813,275 @@ func (r *SignalsReceiver) Verify(state string) error {
 		return fmtErr("ssf", "verification answered %d", status)
 	}
 	return nil
+}
+
+func subjectsOn(party *RelyingParty) bool {
+	if party == nil {
+		return true
+	}
+	ssf, ok := asMap(party.config["ssf"])
+	if !ok {
+		return true
+	}
+	value, present := ssf["addSubjects"]
+	if !present {
+		return true
+	}
+	flag, isBool := value.(bool)
+	if !isBool {
+		return true
+	}
+	return flag
+}
+
+func (r *SignalsReceiver) withRequestedEvents(stream map[string]any, endpoint string) (map[string]any, error) {
+	requested, ok := eventNames(stream["events_requested"])
+	if !ok {
+		requested, ok = eventNames(stream["events_delivered"])
+	}
+	if !ok {
+		return stream, nil
+	}
+	var missing []string
+	for _, event := range r.eventsRequested {
+		if !containsString(requested, event) {
+			missing = append(missing, event)
+		}
+	}
+	if len(missing) == 0 {
+		return stream, nil
+	}
+	body := map[string]any{
+		"stream_id":        stream["stream_id"],
+		"events_requested": append(append([]string{}, requested...), missing...),
+	}
+	status, parsed, _, err := r.call("PATCH", endpoint, body)
+	if err != nil {
+		r.log.Warn(fmt.Sprintf("ssf: adding %s to stream %s failed: %s", strings.Join(missing, ", "), sprint(stream["stream_id"]), err.Error()))
+		return stream, nil
+	}
+	updated, _ := asMap(parsed)
+	if status == 200 && updated != nil && sprint(updated["stream_id"]) == sprint(stream["stream_id"]) {
+		if updated["delivery"] == nil && stream["delivery"] != nil {
+			updated["delivery"] = stream["delivery"]
+		}
+		return updated, nil
+	}
+	r.log.Warn(fmt.Sprintf("ssf: adding %s to stream %s answered %d: %s", strings.Join(missing, ", "), sprint(stream["stream_id"]), status, clip(jsonCompact(parsed), 300)))
+	return stream, nil
+}
+
+func eventNames(value any) ([]string, bool) {
+	list, ok := asStringList(value)
+	if !ok {
+		return nil, false
+	}
+	return list, true
+}
+
+func (r *SignalsReceiver) policyEvent(event SignalEvent) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			r.log.Warn(fmt.Sprintf("ssf: handing pep-policies-changed to the PEP failed: %v", recovered))
+		}
+	}()
+	if r.client == nil || r.client.embedded == nil {
+		return
+	}
+	r.client.embedded.onPolicyEvent(event.Payload)
+}
+
+func (r *SignalsReceiver) rememberPepStream(stream map[string]any) {
+	if !wantsEvents(r.client) {
+		return
+	}
+	delivered, deliveredKnown := containsPolicy(stream["events_delivered"])
+	requested, requestedKnown := containsPolicy(stream["events_requested"])
+	carried := true
+	if deliveredKnown {
+		carried = delivered
+	} else if requestedKnown {
+		carried = requested
+	}
+	state := pepStreamRequested
+	if !carried {
+		state = pepStreamExcluded
+	}
+	r.mu.Lock()
+	r.pepStream = &state
+	r.mu.Unlock()
+}
+
+func containsPolicy(value any) (bool, bool) {
+	list, ok := eventNames(value)
+	if !ok {
+		return false, false
+	}
+	return containsString(list, policiesChangedEvent), true
+}
+
+func (r *SignalsReceiver) pepStreamCopy() *string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.pepStream == nil {
+		return nil
+	}
+	state := *r.pepStream
+	return &state
+}
+
+func (r *SignalsReceiver) reportPep(state *string) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			r.log.Warn(fmt.Sprintf("ssf: reporting the PEP's stream failed: %v", recovered))
+		}
+	}()
+	if !wantsEvents(r.client) || state == nil {
+		return
+	}
+	r.client.embedded.setEventStream(*state)
+}
+
+func (r *SignalsReceiver) applicationAdded() {
+	if !r.subjectsOn || !wantsEvents(r.client) {
+		return
+	}
+	application := r.client.embedded.application()
+	if application == "" {
+		return
+	}
+	where := r.subjectEndpoint("add_subject_endpoint")
+	if where == nil {
+		return
+	}
+	r.subjectCall(where.endpoint, map[string]any{
+		"stream_id": where.streamID,
+		"subject":   map[string]any{"format": "opaque", "id": application},
+		"verified":  true,
+	}, fmt.Sprintf("Add Subject (opaque) for the application on stream %s", where.streamID))
+}
+
+func (r *SignalsReceiver) subjectAdded(session map[string]any) {
+	if !r.subjectsOn {
+		return
+	}
+	r.addedMu.Lock()
+	defer r.addedMu.Unlock()
+	r.subjectAddedHeld(session)
+}
+
+func (r *SignalsReceiver) subjectAddedHeld(session map[string]any) {
+	where := r.subjectEndpoint("add_subject_endpoint")
+	if where == nil {
+		return
+	}
+	subject := r.subjectOfSession(session)
+	if subject == nil {
+		return
+	}
+	key := subjectKey(subject)
+	if key == "" || r.added[key] {
+		return
+	}
+	if r.subjectCall(where.endpoint, map[string]any{
+		"stream_id": where.streamID,
+		"subject":   subject,
+		"verified":  true,
+	}, fmt.Sprintf("Add Subject (%s) for a signed-in person on stream %s", sprint(subject["format"]), where.streamID)) {
+		r.added[key] = true
+	}
+}
+
+func (r *SignalsReceiver) subjectGone(session map[string]any) {
+	if !r.subjectsOn {
+		return
+	}
+	r.addedMu.Lock()
+	defer r.addedMu.Unlock()
+	subject := r.subjectOfSession(session)
+	if subject == nil {
+		return
+	}
+	key := subjectKey(subject)
+	if key == "" || !r.added[key] {
+		return
+	}
+	for _, other := range r.index.Live() {
+		still := r.subjectOfSession(other)
+		if still != nil && subjectKey(still) == key {
+			return
+		}
+	}
+	where := r.subjectEndpoint("remove_subject_endpoint")
+	if where == nil {
+		return
+	}
+	delete(r.added, key)
+	r.subjectCall(where.endpoint, map[string]any{
+		"stream_id": where.streamID,
+		"subject":   subject,
+	}, fmt.Sprintf("Remove Subject (%s) for a signed-out person on stream %s", sprint(subject["format"]), where.streamID))
+}
+
+type subjectWhere struct {
+	endpoint string
+	streamID string
+}
+
+func (r *SignalsReceiver) subjectEndpoint(name string) *subjectWhere {
+	r.mu.Lock()
+	running := r.running
+	endpoint := ""
+	if r.config != nil {
+		endpoint = sprint(r.config[name])
+	}
+	streamID := sprint(r.stream["stream_id"])
+	r.mu.Unlock()
+	if !running || endpoint == "" || streamID == "" {
+		return nil
+	}
+	return &subjectWhere{endpoint: endpoint, streamID: streamID}
+}
+
+func (r *SignalsReceiver) subjectOfSession(session map[string]any) map[string]any {
+	if session == nil {
+		return nil
+	}
+	r.mu.Lock()
+	issuer := ""
+	if r.config != nil {
+		issuer = sprint(r.config["issuer"])
+	}
+	r.mu.Unlock()
+	if person, ok := session["person"].(string); ok && person != "" {
+		if issuer == "" {
+			return nil
+		}
+		return map[string]any{"format": "iss_sub", "iss": issuer, "sub": person}
+	}
+	if email, ok := session["email"].(string); ok && email != "" {
+		return map[string]any{"format": "email", "email": strings.ToLower(email)}
+	}
+	return nil
+}
+
+func subjectKey(subject map[string]any) string {
+	raw, err := json.Marshal(subject)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+func (r *SignalsReceiver) subjectCall(endpoint string, body map[string]any, what string) bool {
+	status, parsed, _, err := r.call("POST", endpoint, body)
+	if err != nil {
+		r.log.Warn(fmt.Sprintf("ssf: %s failed: %s", what, err.Error()))
+		return false
+	}
+	if status == 200 || status == 201 || status == 204 {
+		return true
+	}
+	r.log.Warn(fmt.Sprintf("ssf: %s answered %d: %s", what, status, clip(jsonCompact(parsed), 300)))
+	return false
 }

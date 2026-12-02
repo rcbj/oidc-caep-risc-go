@@ -24,10 +24,14 @@ func NewSessionIndex(maxSessions int) *SessionIndex {
 	return &SessionIndex{max: maxSessions, sessions: map[string]map[string]any{}}
 }
 
-func (s *SessionIndex) Add(session map[string]any) {
+func (s *SessionIndex) Add(session map[string]any) map[string]any {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	localID := sprint(session["local_id"])
+	var previous map[string]any
+	if existing := s.sessions[localID]; existing != nil {
+		previous = copySession(existing)
+	}
 	if len(s.sessions) >= s.max && s.sessions[localID] == nil {
 		now := nowSec()
 		kept := s.order[:0]
@@ -60,14 +64,17 @@ func (s *SessionIndex) Add(session map[string]any) {
 		s.order = append(s.order, localID)
 	}
 	s.sessions[localID] = stored
+	return previous
 }
 
-func (s *SessionIndex) Remove(localID string) {
+func (s *SessionIndex) Remove(localID string) map[string]any {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.sessions[localID]; !ok {
-		return
+	existing := s.sessions[localID]
+	if existing == nil {
+		return nil
 	}
+	popped := copySession(existing)
 	delete(s.sessions, localID)
 	kept := s.order[:0]
 	for _, key := range s.order {
@@ -76,6 +83,38 @@ func (s *SessionIndex) Remove(localID string) {
 		}
 	}
 	s.order = kept
+	return popped
+}
+
+// Live lists the sessions still in force, oldest first.
+func (s *SessionIndex) Live() []map[string]any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := nowSec()
+	var out []map[string]any
+	kept := s.order[:0]
+	for _, key := range s.order {
+		value := s.sessions[key]
+		if value == nil {
+			continue
+		}
+		if exp, ok := stamp(value["expires_at"]); ok && exp <= now {
+			delete(s.sessions, key)
+			continue
+		}
+		kept = append(kept, key)
+		out = append(out, copySession(value))
+	}
+	s.order = kept
+	return out
+}
+
+func copySession(in map[string]any) map[string]any {
+	out := make(map[string]any, len(in))
+	for key, value := range in {
+		out[key] = value
+	}
+	return out
 }
 
 func (s *SessionIndex) find(match func(map[string]any) bool) []string {

@@ -8,6 +8,8 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
+	"encoding/pem"
 	"net/http"
 	"net/url"
 	"strings"
@@ -21,10 +23,12 @@ type dpopKey struct {
 	private *ecdsa.PrivateKey
 	jwk     map[string]string
 	jkt     string
+	pem     string
 }
 
 func newDPoPKey(pemText string) (*dpopKey, error) {
 	var private *ecdsa.PrivateKey
+	stored := pemText
 	if pemText != "" {
 		if !strings.Contains(pemText, "-----BEGIN") {
 			return nil, errCode("config", "dpopKey must be a PEM private key (or file:, env:, or a path in a configuration file)")
@@ -40,6 +44,11 @@ func newDPoPKey(pemText string) (*dpopKey, error) {
 			return nil, errCause("config", "the DPoP key could not be generated: "+err.Error(), err)
 		}
 		private = generated
+		pkcs8, err := x509.MarshalPKCS8PrivateKey(private)
+		if err != nil {
+			return nil, errCause("config", "the DPoP key could not be generated: "+err.Error(), err)
+		}
+		stored = string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8}))
 	}
 	public, err := private.PublicKey.ECDH()
 	if err != nil {
@@ -58,7 +67,7 @@ func newDPoPKey(pemText string) (*dpopKey, error) {
 	// RFC 7638: the required members in lexicographic order, no whitespace.
 	canonical := `{"crv":"P-256","kty":"EC","x":"` + jwk["x"] + `","y":"` + jwk["y"] + `"}`
 	sum := sha256.Sum256([]byte(canonical))
-	return &dpopKey{private: private, jwk: jwk, jkt: B64URLEncode(sum[:])}, nil
+	return &dpopKey{private: private, jwk: jwk, jkt: B64URLEncode(sum[:]), pem: stored}, nil
 }
 
 // HTU is the htu of a proof: the request URL without its query and fragment.
