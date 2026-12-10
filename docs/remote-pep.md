@@ -66,10 +66,10 @@ go build ./...                   # without: nothing links iya-pep-go
 
 - **Without the tag** this library does not import `github.com/rcbj/iya-pep-go`, so an application that does not want the PEP does not link it (`go list -deps` names no `iya-pep-go` package). `rp.Pep()`, `rp.Decide` and `rp.DecideSession` exist only with the tag. A configuration with a `pep` section is refused when it is loaded, never ignored, because ignoring it would leave the pages it guards unguarded: `pep is configured, and this build has no embedded PEP: build with -tags iyapep (github.com/rcbj/iya-pep-go)`.
 - **One `-tags iyapep` enables it in every rcbj Go library at once**, since a Go build tag is not scoped to a module.
-- **The module is pinned to one commit.** `go.mod` names a pseudo-version, which is a commit, never a branch; `go.sum` holds its hash. There is no `replace` to a local path. To move it:
+- **The module is required by its released version.** `go.mod` names a tagged release of iya-pep-go (`v0.1.0`), never a commit or a branch; `go.sum` holds its hash. There is no `replace` to a local path. To move it:
 
 ```bash
-GOPROXY=https://proxy.golang.org,direct go get github.com/rcbj/iya-pep-go@<commit>
+GOPROXY=https://proxy.golang.org,direct go get github.com/rcbj/iya-pep-go@<version>
 ```
 
 - **The images include it.** The Docker test stage runs `go test ./...` and then `go test -tags iyapep ./...`, and the demo image is built with the tag. A missing module fails the build, and the PEP tests do not skip.
@@ -168,7 +168,7 @@ The PEP's service account has no password and is a member of `remote-peps`. Its 
 | Every decision Unavailable, `Status().Registered` false, a problem mentioning 403 | The PEP's entry has no binding, or is bound to another application (iya-sts `STS-XACML-0338`, `0339`). Repeat step 3 with the right `application`. |
 | Unavailable, and a problem naming the token endpoint (`invalid_grant`) | The key is not certified for this account, or the account is not in `remote-peps` (steps 2 and 3). |
 | Unavailable with "no policy" (`local`) | The first pull has not succeeded. Check `Status().LastError`: a 403 on the policy pull (`STS-XACML-0343`) means the PEP is not registered as an embedded `local` PEP bound to that application. |
-| A registration refused with 400 (`STS-XACML-0340`) | The iya-sts release does not support this PEP's protocol version. Upgrade iya-sts, or move the iya-pep-go pin. |
+| A registration refused with 400 (`STS-XACML-0340`) | The iya-sts release does not support this PEP's protocol version. Upgrade iya-sts, or move to a newer iya-pep-go release. |
 | A Deny saying the evaluation was refused | A resource, action or context property you sent has no catalogue row (step 4). Subject claims without a row are dropped, not refused. |
 | A Deny although the policy should permit | The policy reads a claim that has no catalogue row, so it never arrives (step 4). Or a Permit carried an obligation type missing from `supportedObligations`. |
 | Policy changes take minutes to apply (`local`) | The stream does not carry the event, so only the `fallbackPollMs` poll brings the change. Check the console's *policy-change events* column, `ssfAllowedEvents` (step 6), and the receiver's log for a refused stream update. |
