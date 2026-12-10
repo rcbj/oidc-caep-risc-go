@@ -8,7 +8,8 @@ FROM golang:1.27-bookworm AS test
 WORKDIR /src
 # Only what the build and the suite read, so a new trust chain in demo/
 # generated does not retest anything.
-# go.sum pins github.com/rcbj/iya-pep-go. The embedded PEP is optional,
+# go.mod requires github.com/rcbj/iya-pep-go by its released version and
+# go.sum holds its hash. The embedded PEP is optional,
 # compiled only with the iyapep build tag, so the suite runs twice: without
 # the tag (a pep section is refused and nothing links iya-pep-go) and with it
 # (the PEP tests). A missing module fails the build; no PEP test is skipped.
