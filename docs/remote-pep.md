@@ -35,7 +35,7 @@ Register the confidential OpenID Connect client as usual. `scripts/configure_iya
 
 ### 2. Create the PEP's service account
 
-The PEP signs in as its own service account, not as a person and not as the application. The demo account is `pep-oidc-demo` (override with `--pep-name`), a member of `remote-peps`, with no password.
+The PEP signs in as its own service account, not as a person and not as the application. The demo account is `pep-oidc-caep-risc-go-demo` (override with `--pep-name`), a member of `remote-peps`, with no password.
 
 ### 3. Make the PEP's key, certify it and bind the PEP
 
@@ -80,7 +80,7 @@ The `pep` section is read with `pep.PepConfig.FromMap`, which takes the section 
 
 ```json
 "pep": {
-  "name": "pep-oidc-demo",
+  "name": "pep-oidc-caep-risc-go-demo",
   "mode": "local",
   "assertionKey": "demo/generated/pep-key.pem"
 }
@@ -193,7 +193,7 @@ docker compose up --build
 ```
 
 This registers the client as without `--pep`, then does steps 2 to 6:
-- the service account `pep-oidc-demo` (`--pep-name`) in `remote-peps`;
+- the service account `pep-oidc-caep-risc-go-demo` (`--pep-name`) in `remote-peps`;
 - a P-256 key in `demo/generated/pep-key.pem`, made with `openssl` (0600, never printed, never in the image), certified from its own request with the PEP bound to the demo's application;
 - the catalogue row `subject.acr` → `urn:example:acr`;
 - the demo application's own policy;

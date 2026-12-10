@@ -633,24 +633,27 @@ flag = cfg.parse_args(["--pep", "--dry-run"])
 assert bare["pep"] == "local" and bare["dryRun"] is False, bare
 assert central["pep"] == "central" and central["dryRun"] is True, central
 assert flag["pep"] == "local" and flag["dryRun"] is True, flag
+# Each language's demo has its own PEP account: a shared one is re-bound by whichever installs last.
+assert cfg.PEP_NAME == "pep-oidc-caep-risc-go-demo", cfg.PEP_NAME
+assert bare["pepName"] == cfg.PEP_NAME, bare
 policy = cfg.orders_policy()
 assert "urn:example:acr" in policy and 'attr1 == "abc123"' in policy and "deny" in policy, policy
 fd, path = tempfile.mkstemp(suffix=".json")
 os.close(fd)
 with open(path, "w", encoding="utf-8") as out:
     json.dump({"clientId": "app", "pep": {"heartbeatIntervalMs": 30000, "clientId": "sts-remote-pep"}}, out)
-cfg.write_pep_section(path, "pep-oidc-demo", "local")
+cfg.write_pep_section(path, "pep-oidc-caep-risc-go-demo", "local")
 written = json.load(open(path, encoding="utf-8"))
 section = written["pep"]
 assert section["heartbeatIntervalMs"] == 30000, section
 assert section["clientId"] == "sts-remote-pep", section
 assert section["assertionKey"] == cfg.PEP_KEY_IN_SECTION, section
-assert section["name"] == "pep-oidc-demo" and section["mode"] == "local", section
+assert section["name"] == "pep-oidc-caep-risc-go-demo" and section["mode"] == "local", section
 key = os.path.join(tempfile.mkdtemp(), "pep-key.pem")
 cfg.make_pep_key(key)
 mode = os.stat(key).st_mode & 0o777
 assert mode == 0o600, oct(mode)
-csr = cfg.pep_csr(key, "pep-oidc-demo")
+csr = cfg.pep_csr(key, "pep-oidc-caep-risc-go-demo")
 csr_path = key + ".csr"
 with open(csr_path, "w", encoding="utf-8") as out:
     out.write(csr)
@@ -668,7 +671,7 @@ print(csr_path)
 		t.Fatal(err)
 	}
 	text := string(subject)
-	if !strings.Contains(text, "pep-oidc-demo") || strings.Contains(strings.ToLower(text), "localhost") {
+	if !strings.Contains(text, "pep-oidc-caep-risc-go-demo") || strings.Contains(strings.ToLower(text), "localhost") {
 		t.Fatalf("subject %s", text)
 	}
 	_ = os.Remove(csrPath)
