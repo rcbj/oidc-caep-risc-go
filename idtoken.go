@@ -87,8 +87,7 @@ func decodePart(token string, index int, what string) (map[string]any, error) {
 }
 
 func candidates(jwks []map[string]any, alg, kid string) []map[string]any {
-	spec, ok := algSpecs[alg]
-	if !ok {
+	if _, ok := algSpecs[alg]; !ok {
 		return nil
 	}
 	var found []map[string]any
@@ -96,7 +95,8 @@ func candidates(jwks []map[string]any, alg, kid string) []map[string]any {
 		if kid != "" && sprint(jwk["kid"]) != kid {
 			continue
 		}
-		if sprint(jwk["kty"]) != spec.kty {
+		// The key type, curve and (for AKP) bound algorithm must fit alg.
+		if !jwkFitsAlg(alg, jwk) {
 			continue
 		}
 		if use, ok := jwk["use"]; ok && use != nil && sprint(use) != "" && sprint(use) != "sig" {

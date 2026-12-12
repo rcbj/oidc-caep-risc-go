@@ -87,6 +87,14 @@ The PEP's key is its own. This library refuses a `pep.assertionKey` whose thumbp
 
 **The PEP is optional, and compiled only with the `iyapep` build tag** (`go build -tags iyapep`), as Rust's library has an optional `pep` feature. Without the tag nothing links `github.com/rcbj/iya-pep-go`, `rp.Pep()`, `rp.Decide` and `rp.DecideSession` do not exist, and a configuration with a `pep` section is refused at load: `pep is configured, and this build has no embedded PEP: build with -tags iyapep (github.com/rcbj/iya-pep-go)`. `go.mod` requires the module by its released version (`v0.1.0`), never by a commit. The Docker test stage runs the suite without the tag and with it, the demo image is built with it, and the PEP tests do not skip.
 
+## Signature algorithms
+
+`VerifyCompactJWS` (Security Event Tokens) and the ID token validator verify with RS256, RS384, RS512, PS256, PS384, PS512 (an RSA key of at least 2048 bits), ES256, ES384, ES512 (fixed-width `r || s`), ES256K (secp256k1, RFC 8812), `EdDSA` on Ed25519 **and** Ed448 (RFC 8037: the key's `crv` decides, and a key is used only for its own curve), `Ed25519`, ML-DSA-44, ML-DSA-65, ML-DSA-87 (FIPS 204, pure, `kty` `AKP` keys of RFC 9964), SLH-DSA-SHA2-128s and SLH-DSA-SHAKE-128s (FIPS 205, pure), and the composites ML-DSA-44-ES256, ML-DSA-65-ES256, ML-DSA-65-ES384, ML-DSA-87-ES384 and ML-DSA-44-Ed25519 (draft-ietf-jose-pq-composite-sigs-07; the -03 raw ECDSA encodings, `x || y` and `r || s`, are accepted too) and ML-DSA-65-Ed25519 and ML-DSA-87-Ed448 (-03). Both halves of a composite must verify. The key must fit the algorithm: an AKP key's `alg` must name it, and an EC key's `crv` must be its curve. ID tokens also accept HS256, HS384 and HS512 with the client secret when `idTokenSigningAlgs` names them; the default allow-list stays `["RS256"]`, and every name must also be advertised by the provider. A Security Event Token is never verified with HMAC.
+
+ML-DSA is Go's own `crypto/mldsa`. Ed448 and SLH-DSA come from [`github.com/cloudflare/circl`](https://github.com/cloudflare/circl) (BSD-3-Clause), secp256k1 from [`github.com/decred/dcrd/dcrec/secp256k1/v4`](https://github.com/decred/dcrd) (ISC); the standard library has neither.
+
+`testdata/sig-interop` holds interop vectors signed by iya-sts (data only). `sig_vectors_test.go` runs every one through the Security Event Token receiver and the ID token signature check, and fails when an algorithm on an allow-list has no vector that verifies.
+
 ## Goroutine safety
 
 - **Share one `*RelyingParty` across every request goroutine.** `Authorize`, `Complete`, `CompleteSession`, `SessionAccessToken`, `Session`, `RemoveSession`, `UserInfo`, `Refresh`, `ClientCredentials`, `ResourceRequest` and `Decide` may run at once. A callback's code is spent once, whichever goroutine delivers it first.
