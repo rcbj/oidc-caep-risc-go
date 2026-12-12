@@ -28,7 +28,7 @@ import (
 
 const (
 	testClient = "oidc-caep-risc-go-demo"
-	testSecret = "test-secret"
+	testSecret = "test-secret-at-least-as-long-as-a-sha-512-output-0123456789abcdef"
 	testScopes = "openid profile email offline_access ssf.read ssf.manage"
 )
 

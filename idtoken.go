@@ -132,6 +132,27 @@ func candidates(jwks []map[string]any, alg, kid string) []map[string]any {
 	return found
 }
 
+// hmacSecretLongEnough refuses a client secret shorter than the hash output of the HMAC
+// algorithm (32, 48 or 64 octets for HS256/384/512), as RFC 7518 section 3.2 requires. It is
+// checked before any MAC is computed; the length is of the secret's octets.
+func hmacSecretLongEnough(secret, alg string) error {
+	need := 0
+	switch alg {
+	case "HS256":
+		need = 32
+	case "HS384":
+		need = 48
+	case "HS512":
+		need = 64
+	default:
+		return nil
+	}
+	if len(secret) < need {
+		return fmtErr("signature", "the ID token was refused: the client secret is %d octets; %s needs at least %d (RFC 7518 section 3.2)", len(secret), alg, need)
+	}
+	return nil
+}
+
 func signatureOK(token, alg string, jwks []map[string]any, secret string) (bool, error) {
 	parts := strings.Split(token, ".")
 	signing := []byte(parts[0] + "." + parts[1])
@@ -140,6 +161,9 @@ func signatureOK(token, alg string, jwks []map[string]any, secret string) (bool,
 		return false, errCause("signature", "the ID token is not a compact JWS: "+err.Error(), err)
 	}
 	if strings.HasPrefix(alg, "HS") {
+		if err := hmacSecretLongEnough(secret, alg); err != nil {
+			return false, err
+		}
 		return VerifySignature([]byte(secret), alg, signing, sig), nil
 	}
 	header, err := decodePart(token, 0, "header")
