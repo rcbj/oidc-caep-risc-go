@@ -41,7 +41,7 @@ The same defaults and rules apply whether the client is loaded with `FromFile` /
 | `par` | `auto` | `auto` pushes the authorization request when the provider has a PAR endpoint; `always` fails at creation without one; `never` does not push. When the provider's metadata says `require_pushed_authorization_requests: true`, `never` fails at creation and `auto` always pushes. |
 | `dpop` | `auto` | DPoP (RFC 9449). `auto` uses it when the provider's `dpop_signing_alg_values_supported` lists ES256; `always` fails at creation when it does not; `never` sends no proofs. |
 | `dpopKey` | none | A PEM ES256 (P-256) private key (inline, `file:`, `env:`, or a path in a configuration file). Without it the client generates a key when it is created and holds it in memory only. Name one when several processes share sign-ins. |
-| `idTokenSigningAlgs` | `["RS256"]` | The ID token algorithm allow-list. Each algorithm must also be advertised by the provider (the others are dropped; none left fails at creation). `none` is never accepted. A symmetric algorithm (`HS256`...) is accepted only when it is named here, and the client secret must be at least 32/48/64 octets for HS256/384/512. |
+| `idTokenSigningAlgs` | `["RS256"]` | The ID token algorithm allow-list. Each algorithm must also be advertised by the provider (the others are dropped; none left fails at creation). `none` is never accepted. A symmetric algorithm (`HS256`...) is accepted only when it is named here, and the client secret must be at least 32/48/64 octets for HS256/384/512. The algorithms are listed under [Signature algorithms](#signature-algorithms). |
 | `idTokenSignedResponseAlg` | none | One pinned algorithm; it replaces the allow-list and must be advertised. |
 | `requireIdTokenTypAndAtHash` | `true` | The ID token header must carry `typ` `JWT` or `application/jwt` (any case), and when the token response carries an access token the ID token must carry a matching `at_hash`. `false` checks each only when present. |
 | `acrValues` | none | A list (or a space-separated string). When set, or when `AuthorizeOptions.ACRValues` is given, the request carries `acr_values`, the transaction keeps them (`Transaction.ACRValues`), and the ID token from the code exchange must carry an `acr` that is one of them. A refresh does not re-check `acr`. |
@@ -89,11 +89,45 @@ The PEP's key is its own. This library refuses a `pep.assertionKey` whose thumbp
 
 ## Signature algorithms
 
-`VerifyCompactJWS` (Security Event Tokens) and the ID token validator verify with RS256, RS384, RS512, PS256, PS384, PS512 (an RSA key of at least 2048 bits), ES256, ES384, ES512 (fixed-width `r || s`), ES256K (secp256k1, RFC 8812), `EdDSA` on Ed25519 **and** Ed448 (RFC 8037: the key's `crv` decides, and a key is used only for its own curve), `Ed25519`, ML-DSA-44, ML-DSA-65, ML-DSA-87 (FIPS 204, pure, `kty` `AKP` keys of RFC 9964), SLH-DSA-SHA2-128s and SLH-DSA-SHAKE-128s (FIPS 205, pure), and the composites ML-DSA-44-ES256, ML-DSA-65-ES256, ML-DSA-65-ES384, ML-DSA-87-ES384 and ML-DSA-44-Ed25519 (draft-ietf-jose-pq-composite-sigs-07; the -03 raw ECDSA encodings, `x || y` and `r || s`, are accepted too) and ML-DSA-65-Ed25519 and ML-DSA-87-Ed448 (-03). Both halves of a composite must verify. The key must fit the algorithm: an AKP key's `alg` must name it, and an EC key's `crv` must be its curve. ID tokens also accept HS256, HS384 and HS512 with the client secret when `idTokenSigningAlgs` names them. The client secret is then the key and must be at least the hash's output: 32 octets for HS256, 48 for HS384, 64 for HS512 (RFC 7518 section 3.2); a shorter one makes every such ID token fail validation before any MAC is computed, so a client registered with a short secret must be given a new one. The default allow-list stays `["RS256"]`, and every name must also be advertised by the provider. A Security Event Token is never verified with HMAC. `at_hash`, `c_hash` and `s_hash` use the hash of an explicit per-algorithm table (`idTokenClaimHashes` in `idtoken.go`): SHA-256/384/512 for the registered algorithms by their size and for ES256K SHA-256, SHA-512 for EdDSA on either curve, and for the post-quantum ones the hash iya-sts uses: ML-DSA-44 SHA-256, ML-DSA-65 SHA-384, ML-DSA-87 SHA-512, SLH-DSA SHA-256, ML-DSA-44-ES256 and ML-DSA-65-ES256 SHA-256, ML-DSA-65-ES384 and ML-DSA-87-ES384 SHA-384, the Ed25519 composites SHA-512, ML-DSA-87-Ed448 SHAKE256 with 114 octets of output.
+`VerifyCompactJWS` (Security Event Tokens) and the ID token validator (ID tokens and signed UserInfo responses) verify exactly these. The ID token allow-list `idTokenSigningAlgs` defaults to `["RS256"]`; every name on it must also be advertised by the provider.
 
-ML-DSA is Go's own `crypto/mldsa`. Ed448 and SLH-DSA come from [`github.com/cloudflare/circl`](https://github.com/cloudflare/circl) (BSD-3-Clause), secp256k1 from [`github.com/decred/dcrd/dcrec/secp256k1/v4`](https://github.com/decred/dcrd) (ISC); the standard library has neither.
+| Algorithm | Kind | Verified on | Notes |
+|---|---|---|---|
+| `RS256` | RSA PKCS#1 v1.5, SHA-256 | Security Event Tokens, ID tokens, signed UserInfo | RSA key of at least 2048 bits |
+| `RS384` | RSA PKCS#1 v1.5, SHA-384 | Security Event Tokens, ID tokens, signed UserInfo | RSA key of at least 2048 bits |
+| `RS512` | RSA PKCS#1 v1.5, SHA-512 | Security Event Tokens, ID tokens, signed UserInfo | RSA key of at least 2048 bits |
+| `PS256` | RSA-PSS, SHA-256 | Security Event Tokens, ID tokens, signed UserInfo | RSA key of at least 2048 bits |
+| `PS384` | RSA-PSS, SHA-384 | Security Event Tokens, ID tokens, signed UserInfo | RSA key of at least 2048 bits |
+| `PS512` | RSA-PSS, SHA-512 | Security Event Tokens, ID tokens, signed UserInfo | RSA key of at least 2048 bits |
+| `ES256` | ECDSA P-256, SHA-256 | Security Event Tokens, ID tokens, signed UserInfo | fixed-width `r || s`; key `crv` P-256 |
+| `ES384` | ECDSA P-384, SHA-384 | Security Event Tokens, ID tokens, signed UserInfo | fixed-width `r || s`; key `crv` P-384 |
+| `ES512` | ECDSA P-521, SHA-512 | Security Event Tokens, ID tokens, signed UserInfo | fixed-width `r || s`; key `crv` P-521 |
+| `ES256K` | ECDSA secp256k1, SHA-256 | Security Event Tokens, ID tokens, signed UserInfo | RFC 8812; key `crv` secp256k1 |
+| `EdDSA` | EdDSA on Ed25519 and Ed448 | Security Event Tokens, ID tokens, signed UserInfo | RFC 8037; the key's `crv` decides, and a key is used only for its own curve |
+| `Ed25519` | EdDSA on Ed25519 (fully specified, RFC 9864) | Security Event Tokens, ID tokens, signed UserInfo | OKP key, `crv` Ed25519 |
+| `ML-DSA-44` | ML-DSA (FIPS 204, pure) | Security Event Tokens, ID tokens, signed UserInfo | `AKP` key (RFC 9964) whose `alg` names it |
+| `ML-DSA-65` | ML-DSA (FIPS 204, pure) | Security Event Tokens, ID tokens, signed UserInfo | `AKP` key whose `alg` names it |
+| `ML-DSA-87` | ML-DSA (FIPS 204, pure) | Security Event Tokens, ID tokens, signed UserInfo | `AKP` key whose `alg` names it |
+| `SLH-DSA-SHA2-128s` | SLH-DSA (FIPS 205, pure) | Security Event Tokens, ID tokens, signed UserInfo | `AKP` key whose `alg` names it |
+| `SLH-DSA-SHAKE-128s` | SLH-DSA (FIPS 205, pure) | Security Event Tokens, ID tokens, signed UserInfo | `AKP` key whose `alg` names it |
+| `ML-DSA-44-ES256` | composite ML-DSA + ECDSA P-256 | Security Event Tokens, ID tokens, signed UserInfo | -07, and -03 encodings |
+| `ML-DSA-65-ES256` | composite ML-DSA + ECDSA P-256 | Security Event Tokens, ID tokens, signed UserInfo | -07, and -03 encodings |
+| `ML-DSA-65-ES384` | composite ML-DSA + ECDSA P-384 | Security Event Tokens, ID tokens, signed UserInfo | -07, and -03 encodings |
+| `ML-DSA-87-ES384` | composite ML-DSA + ECDSA P-384 | Security Event Tokens, ID tokens, signed UserInfo | -07, and -03 encodings |
+| `ML-DSA-44-Ed25519` | composite ML-DSA + Ed25519 | Security Event Tokens, ID tokens, signed UserInfo | -07, and -03 encodings |
+| `ML-DSA-65-Ed25519` | composite ML-DSA + Ed25519 | Security Event Tokens, ID tokens, signed UserInfo | -03 name |
+| `ML-DSA-87-Ed448` | composite ML-DSA + Ed448 | Security Event Tokens, ID tokens, signed UserInfo | -03 name |
+| `HS256` | HMAC SHA-256 | ID tokens, signed UserInfo (only when named in `idTokenSigningAlgs`) | client secret of at least 32 octets |
+| `HS384` | HMAC SHA-384 | ID tokens, signed UserInfo (only when named in `idTokenSigningAlgs`) | client secret of at least 48 octets |
+| `HS512` | HMAC SHA-512 | ID tokens, signed UserInfo (only when named in `idTokenSigningAlgs`) | client secret of at least 64 octets |
 
-`testdata/sig-interop` holds interop vectors signed by iya-sts (data only). `sig_vectors_test.go` runs every one through the Security Event Token receiver and the ID token signature check, and fails when an algorithm on an allow-list has no vector that verifies.
+- **Composites.** draft-ietf-jose-pq-composite-sigs: the -07 encoding and the -03 raw encodings (ECDSA `x || y` keys and `r || s` signatures) are both accepted, and both halves must verify. ML-DSA-65-Ed25519 and ML-DSA-87-Ed448 are -03 names. ML-DSA-44/65/87 are registered (RFC 9964); SLH-DSA and the composite names are draft names.
+- **Keys.** A key is chosen by `kid` when the token names one, and must fit the algorithm: an EC key's `crv` is its curve, an OKP key's `crv` its curve, an AKP key's `alg` names it, and a key's own `alg` and `use` (when present) must agree. An RSA key under 2048 bits is refused.
+- **Refused.** `none`, always. HS256/384/512 on a Security Event Token (a transmitter signs with its private key), and on ID tokens unless `idTokenSigningAlgs` names them.
+- **HMAC client secret.** For HS256/384/512 the client secret is the key and must be at least the hash's output: 32, 48 or 64 octets (RFC 7518 section 3.2), counted in octets. A shorter one makes every such ID token fail with the `signature` error before any MAC is computed, so a client registered with a short secret must be given a new one.
+- **`at_hash`, `c_hash`, `s_hash`.** The hash comes from an explicit per-algorithm table (`idTokenClaimHashes` in `idtoken.go`), never from the digits in the name: SHA-256/384/512 for RS/PS/ES/HS by their size, SHA-256 for ES256K, SHA-512 for EdDSA on either curve and for `Ed25519`, ML-DSA-44 SHA-256, ML-DSA-65 SHA-384, ML-DSA-87 SHA-512, SLH-DSA SHA-256, ML-DSA-44-ES256 and ML-DSA-65-ES256 SHA-256, ML-DSA-65-ES384 and ML-DSA-87-ES384 SHA-384, the Ed25519 composites SHA-512, ML-DSA-87-Ed448 SHAKE256 with 114 octets of output.
+- **Runtime.** Go 1.27 or later (`go.mod`): RSA, ECDSA, Ed25519, HMAC and ML-DSA (`crypto/mldsa`) are the standard library's. Ed448 and SLH-DSA come from [`github.com/cloudflare/circl`](https://github.com/cloudflare/circl) v1.6.5 (BSD-3-Clause), secp256k1 from [`github.com/decred/dcrd/dcrec/secp256k1/v4`](https://github.com/decred/dcrd) v4.4.1 (ISC); the standard library has neither.
+- **Interop.** `testdata/sig-interop` holds vectors produced by iya-sts's own signer (data only). `sig_vectors_test.go` runs every one through the Security Event Token receiver and the ID token signature check, and `TestEveryListedJWSAlgorithmHasAPassingVector` fails when an algorithm on an allow-list has no vector that verifies.
 
 ## Goroutine safety
 
