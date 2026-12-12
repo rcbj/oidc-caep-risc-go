@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -311,4 +312,48 @@ func mustKey(t *testing.T, jwk map[string]any) any {
 		t.Fatal(err)
 	}
 	return key
+}
+
+// RFC 7518 section 3.2: an HMAC key must be at least the hash's output. A client
+// secret one octet short is refused before any MAC is computed; one exactly long
+// enough verifies, through the whole ID token validator.
+func TestHMACIDTokenNeedsASecretAsLongAsTheHash(t *testing.T) {
+	now := time.Now().Unix()
+	claims, _ := json.Marshal(map[string]any{"iss": "https://op", "sub": "s", "aud": "client", "exp": now + 60, "iat": now})
+	body := B64URLEncode(claims)
+	for alg, size := range map[string]int{"HS256": 32, "HS384": 48, "HS512": 64} {
+		t.Run(alg, func(t *testing.T) {
+			sign := func(secret string) string {
+				header := B64URLEncode([]byte(`{"alg":"` + alg + `","typ":"JWT"}`))
+				signature, err := SignJWS([]byte(secret), alg, []byte(header+"."+body))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return header + "." + body + "." + B64URLEncode(signature)
+			}
+			exact := strings.Repeat("k", size)
+			checks := tokenChecks{Issuer: "https://op", ClientID: "client", Algorithms: []string{alg}, ClientSecret: exact, RequireTyp: true}
+			if _, err := ValidateIDToken(sign(exact), checks); err != nil {
+				t.Fatalf("a %d-octet secret was refused: %v", size, err)
+			}
+			short := exact[:size-1]
+			checks.ClientSecret = short
+			_, err := ValidateIDToken(sign(short), checks)
+			want := fmt.Sprintf("the client secret is %d octets; %s needs at least %d (RFC 7518 section 3.2)", size-1, alg, size)
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("a %d-octet secret: %v", size-1, err)
+			}
+			if oe, ok := err.(*OidcError); !ok || oe.Code != "signature" {
+				t.Fatalf("not the ID token signature error: %#v", err)
+			}
+			// Octets, not characters: 16 two-octet characters are 32 octets.
+			if alg == "HS256" {
+				wide := strings.Repeat("é", 16)
+				checks.ClientSecret = wide
+				if _, err := ValidateIDToken(sign(wide), checks); err != nil {
+					t.Fatalf("a 32-octet UTF-8 secret was refused: %v", err)
+				}
+			}
+		})
+	}
 }
