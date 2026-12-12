@@ -82,7 +82,7 @@ Open `http://127.0.0.1:$PORT` after the provider is up. Do not bind port 3000 or
 
 ## Signature algorithms
 
-`sigalgs.go` holds ES256K, Ed448, ML-DSA, SLH-DSA and the composite ML-DSA verification (shared, word for word apart from the package line, with the other Go auth libraries). `jwkFitsAlg` decides which JWKs may verify an algorithm. A new algorithm goes on the allow-list only with a vector in `testdata/sig-interop` that verifies; `sig_vectors_test.go` fails otherwise. README *Signature algorithms* lists them.
+`sigalgs.go` holds ES256K, Ed448, ML-DSA, SLH-DSA and the composite ML-DSA verification (shared, word for word apart from the package line, with the other Go auth libraries). `jwkFitsAlg` decides which JWKs may verify an algorithm. A new algorithm goes on the allow-list only with a vector in `testdata/sig-interop` that verifies; `sig_vectors_test.go` fails otherwise. README *Signature algorithms* lists them. The ID token hash claims (`at_hash`, `c_hash`, `s_hash`) take their hash from the explicit table `idTokenClaimHashes`, never from the digits in the algorithm name; `hashclaim_test.go` tests every row.
 
 ## Releases
 
