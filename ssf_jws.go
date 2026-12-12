@@ -54,7 +54,8 @@ func VerifyCompactJWS(token string, keys []map[string]any) (map[string]any, map[
 		if kid != "" && sprint(jwk["kid"]) != kid {
 			continue
 		}
-		if sprint(jwk["kty"]) != spec.kty {
+		// The key type, curve and (for AKP) bound algorithm must fit alg.
+		if !jwkFitsAlg(alg, jwk) {
 			continue
 		}
 		if use, has := jwk["use"]; has && use != nil && sprint(use) != "" && sprint(use) != "sig" {

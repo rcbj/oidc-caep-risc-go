@@ -35,6 +35,7 @@ var algSpecs = map[string]algSpec{
 	"ES256":   {"EC", "sha256", "p1363"},
 	"ES384":   {"EC", "sha384", "p1363"},
 	"ES512":   {"EC", "sha512", "p1363"},
+	"ES256K":  {"EC", "sha256", "es256k"},
 	"EdDSA":   {"OKP", "", "eddsa"},
 	"Ed25519": {"OKP", "", "eddsa"},
 	"HS256":   {"oct", "sha256", "hmac"},
@@ -42,15 +43,38 @@ var algSpecs = map[string]algSpec{
 	"HS512":   {"oct", "sha512", "hmac"},
 }
 
+// pqJWSAlgs are verified with an AKP key (RFC 9964): ML-DSA (FIPS 204),
+// SLH-DSA (FIPS 205) and composite ML-DSA (draft-ietf-jose-pq-composite-sigs).
+var pqJWSAlgs = []string{
+	"ML-DSA-44", "ML-DSA-65", "ML-DSA-87", "SLH-DSA-SHA2-128s", "SLH-DSA-SHAKE-128s",
+	"ML-DSA-44-ES256", "ML-DSA-65-ES256", "ML-DSA-65-ES384", "ML-DSA-87-ES384",
+	"ML-DSA-44-Ed25519", "ML-DSA-65-Ed25519", "ML-DSA-87-Ed448",
+}
+
+func init() {
+	for _, alg := range pqJWSAlgs {
+		algSpecs[alg] = algSpec{"AKP", "", "akp"}
+	}
+}
+
+// minRSABits is the smallest RSA modulus a signature is accepted from.
+const minRSABits = 2048
+
 // AsymmetricJWSAlgs are the asymmetric JWS algorithms this client verifies.
 // HMAC algorithms are accepted only when an ID token names one explicitly.
 var AsymmetricJWSAlgs = []string{
-	"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA", "Ed25519",
+	"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "ES256K", "EdDSA", "Ed25519",
+	"ML-DSA-44", "ML-DSA-65", "ML-DSA-87", "SLH-DSA-SHA2-128s", "SLH-DSA-SHAKE-128s",
+	"ML-DSA-44-ES256", "ML-DSA-65-ES256", "ML-DSA-65-ES384", "ML-DSA-87-ES384",
+	"ML-DSA-44-Ed25519", "ML-DSA-65-Ed25519", "ML-DSA-87-Ed448",
 }
 
 // SupportedJWSAlgs are the algorithms a Security Event Token may use.
 var SupportedJWSAlgs = []string{
-	"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA", "Ed25519",
+	"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "ES256K", "EdDSA", "Ed25519",
+	"ML-DSA-44", "ML-DSA-65", "ML-DSA-87", "SLH-DSA-SHA2-128s", "SLH-DSA-SHAKE-128s",
+	"ML-DSA-44-ES256", "ML-DSA-65-ES256", "ML-DSA-65-ES384", "ML-DSA-87-ES384",
+	"ML-DSA-44-Ed25519", "ML-DSA-65-Ed25519", "ML-DSA-87-Ed448",
 }
 
 func hashOf(name string) (crypto.Hash, func() hash.Hash) {
@@ -229,7 +253,7 @@ func VerifySignature(key any, alg string, input, signature []byte) bool {
 		return hmac.Equal(mac.Sum(nil), signature)
 	case "pkcs1", "pss":
 		pub, ok := rsaPublic(key)
-		if !ok {
+		if !ok || pub.N.BitLen() < minRSABits {
 			return false
 		}
 		ch, _ := hashOf(spec.hash)
@@ -240,7 +264,7 @@ func VerifySignature(key any, alg string, input, signature []byte) bool {
 		return rsa.VerifyPSS(pub, ch, sum, signature, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: ch}) == nil
 	case "p1363":
 		pub, ok := key.(*ecdsa.PublicKey)
-		if !ok {
+		if !ok || algForCurve(pub.Curve) != alg {
 			return false
 		}
 		size := curveSize(pub.Curve)
@@ -251,12 +275,21 @@ func VerifySignature(key any, alg string, input, signature []byte) bool {
 		s := new(big.Int).SetBytes(signature[size:])
 		sum := digest(spec.hash, input)
 		return ecdsa.Verify(pub, sum, r, s)
+	case "es256k":
+		pub, ok := key.(*secp256k1PublicKey)
+		return ok && verifyES256K(pub, input, signature)
 	case "eddsa":
-		pub, ok := key.(ed25519.PublicKey)
-		if !ok {
-			return false
+		// EdDSA runs the curve the key names (RFC 8037); Ed25519 only Ed25519.
+		switch pub := key.(type) {
+		case ed25519.PublicKey:
+			return ed25519.Verify(pub, input, signature)
+		case ed448PublicKey:
+			return alg == "EdDSA" && verifyEd448(pub, input, signature)
 		}
-		return ed25519.Verify(pub, input, signature)
+		return false
+	case "akp":
+		pub, ok := key.(*akpPublicKey)
+		return ok && verifyAKP(pub, alg, input, signature)
 	default:
 		return false
 	}
@@ -315,6 +348,16 @@ func publicFromJWK(jwk map[string]any, kty string) (any, error) {
 		var curve elliptic.Curve
 		var size int
 		switch crv {
+		case "secp256k1":
+			xb, err := B64URLDecode(sprint(jwk["x"]), "x")
+			if err != nil {
+				return nil, err
+			}
+			yb, err := B64URLDecode(sprint(jwk["y"]), "y")
+			if err != nil {
+				return nil, err
+			}
+			return secp256k1FromXY(xb, yb)
 		case "P-256":
 			curve, size = elliptic.P256(), 32
 		case "P-384":
@@ -337,18 +380,23 @@ func publicFromJWK(jwk map[string]any, kty string) (any, error) {
 		}
 		return &ecdsa.PublicKey{Curve: curve, X: new(big.Int).SetBytes(xb), Y: new(big.Int).SetBytes(yb)}, nil
 	case "OKP":
-		crv, has := jwk["crv"]
-		if has && crv != nil && sprint(crv) != "Ed25519" {
-			return nil, errCode("signature", sprint(crv))
+		crv := sprint(jwk["crv"])
+		if crv != "Ed25519" && crv != "Ed448" {
+			return nil, errCode("signature", "unsupported curve "+crv)
 		}
 		xb, err := B64URLDecode(sprint(jwk["x"]), "x")
 		if err != nil {
 			return nil, err
 		}
+		if crv == "Ed448" {
+			return ed448FromX(xb)
+		}
 		if len(xb) != ed25519.PublicKeySize {
 			return nil, errCode("signature", "Ed25519 length")
 		}
 		return ed25519.PublicKey(append([]byte(nil), xb...)), nil
+	case "AKP":
+		return akpFromJWK(jwk)
 	default:
 		return nil, nil
 	}
