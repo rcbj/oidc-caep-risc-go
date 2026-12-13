@@ -4,6 +4,7 @@
 package oidc
 
 import (
+	"encoding/json"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -40,7 +41,7 @@ func secretValue(raw, baseDir, what string) (string, error) {
 }
 
 func keyValue(raw, baseDir, what string) (string, error) {
-	if strings.HasPrefix(raw, "env:") || strings.HasPrefix(raw, "file:") || strings.Contains(raw, "-----BEGIN") {
+	if strings.HasPrefix(raw, "env:") || strings.HasPrefix(raw, "file:") || strings.Contains(raw, "-----BEGIN") || strings.HasPrefix(strings.TrimSpace(raw), "{") {
 		return secretValue(raw, baseDir, what)
 	}
 	return readPath(raw, baseDir, what)
@@ -408,8 +409,8 @@ func ResolveConfig(raw map[string]any, baseDir string) (map[string]any, error) {
 		return nil, fmtErr("config", "%s needs clientSecret", method)
 	}
 	privateKey := ""
-	if v, ok := raw["privateKey"]; ok && v != nil && sprint(v) != "" {
-		privateKey, err = keyValue(sprint(v), baseDir, "the private key")
+	if v, ok := raw["privateKey"]; ok && v != nil && keyText(v) != "" {
+		privateKey, err = keyValue(keyText(v), baseDir, "the private key")
 		if err != nil {
 			return nil, err
 		}
@@ -464,10 +465,9 @@ func ResolveConfig(raw map[string]any, baseDir string) (map[string]any, error) {
 	if privateKey != "" {
 		out["privateKeyPem"] = privateKey
 	}
+	// No privateKeyAlg: the key decides (RS256 for an RSA key).
 	if v, ok := raw["privateKeyAlg"]; ok && v != nil && sprint(v) != "" {
 		out["privateKeyAlg"] = v
-	} else {
-		out["privateKeyAlg"] = "RS256"
 	}
 	out["tokenEndpointAuthMethod"] = method
 	out["redirectUri"] = redirectURI
@@ -475,13 +475,20 @@ func ResolveConfig(raw map[string]any, baseDir string) (map[string]any, error) {
 		out["postLogoutRedirectUri"] = post
 	}
 	out["scopes"] = scopes
-	for _, key := range []string{"idTokenSignedResponseAlg", "par", "dpop", "clockToleranceSec", "maxIdTokenAgeSec", "idTokenSigningAlgs", "requireIdTokenTypAndAtHash", "acrValues"} {
+	for _, key := range []string{"idTokenSignedResponseAlg", "par", "dpop", "dpopAlg", "privateKeyKid", "allowCbcJwe", "idTokenEncryptedResponseAlg", "idTokenEncryptedResponseEnc", "userinfoEncryptedResponseAlg", "userinfoEncryptedResponseEnc", "clockToleranceSec", "maxIdTokenAgeSec", "idTokenSigningAlgs", "requireIdTokenTypAndAtHash", "acrValues"} {
 		if v, ok := raw[key]; ok && v != nil {
 			out[key] = v
 		}
 	}
-	if v, ok := raw["dpopKey"]; ok && v != nil && strings.TrimSpace(sprint(v)) != "" {
-		pemText, err := keyValue(strings.TrimSpace(sprint(v)), baseDir, "the DPoP key")
+	if v, ok := raw["encryptionKeys"]; ok && v != nil {
+		keys, err := encryptionKeysValue(v, baseDir)
+		if err != nil {
+			return nil, err
+		}
+		out["encryptionKeys"] = keys
+	}
+	if v, ok := raw["dpopKey"]; ok && v != nil && strings.TrimSpace(keyText(v)) != "" {
+		pemText, err := keyValue(strings.TrimSpace(keyText(v)), baseDir, "the DPoP key")
 		if err != nil {
 			return nil, err
 		}
@@ -550,4 +557,43 @@ func FromFile(path string) (*RelyingParty, error) {
 		return nil, err
 	}
 	return Create(cfg)
+}
+
+// keyText is a key setting as text: a string, or a JWK given as a JSON object.
+func keyText(v any) string {
+	if m, ok := v.(map[string]any); ok {
+		raw, err := json.Marshal(m)
+		if err != nil {
+			return ""
+		}
+		return string(raw)
+	}
+	return sprint(v)
+}
+
+// encryptionKeysValue reads encryptionKeys: a JWK Set or a list of private
+// JWKs, inline, or a string naming one (file:, env:, a path).
+func encryptionKeysValue(v any, baseDir string) ([]any, error) {
+	var doc any = v
+	if text, ok := v.(string); ok {
+		value := strings.TrimSpace(text)
+		if !strings.HasPrefix(value, "{") && !strings.HasPrefix(value, "[") {
+			loaded, err := keyValue(value, baseDir, "encryptionKeys")
+			if err != nil {
+				return nil, err
+			}
+			value = loaded
+		}
+		if err := json.Unmarshal([]byte(value), &doc); err != nil {
+			return nil, errCause("config", "encryptionKeys is not a JWK Set", err)
+		}
+	}
+	if set, ok := doc.(map[string]any); ok {
+		doc = set["keys"]
+	}
+	list, ok := doc.([]any)
+	if !ok {
+		return nil, errCode("config", "encryptionKeys must be a JWK Set or a list of private JWKs")
+	}
+	return list, nil
 }

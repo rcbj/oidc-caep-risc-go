@@ -130,7 +130,7 @@ func (errStore) Set(string, *Login) error   { return nil }
 func (errStore) Delete(string) error        { return nil }
 
 func TestPEMThumbprintMatchesTheDPoPThumbprint(t *testing.T) {
-	key, err := newDPoPKey("")
+	key, err := newDPoPKey("", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
