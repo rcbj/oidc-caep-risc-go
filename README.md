@@ -1,6 +1,6 @@
 # oidc-caep-risc-go
 
-A confidential OpenID Connect relying party for a traditional Go application, and a CAEP and RISC receiver on one Shared Signals poll stream. Authorization Code with PKCE (S256) is required. Client authentication is `client_secret_basic`, `client_secret_post`, or `private_key_jwt`. A public client (`tokenEndpointAuthMethod` `"none"`) is refused. The library uses the Go standard library for HTTP, JSON, and RSA signatures.
+A confidential OpenID Connect relying party for a traditional Go application, and a CAEP and RISC receiver on one Shared Signals poll stream. Authorization Code with PKCE (S256) is required. Client authentication is `client_secret_basic`, `client_secret_post`, or `private_key_jwt`. A public client (`tokenEndpointAuthMethod` `"none"`) is refused. The library uses the Go standard library for HTTP, JSON and most signatures, plus `cloudflare/circl` and `decred/dcrd` secp256k1 for the algorithms the standard library lacks; see [Signature algorithms](#signature-algorithms) for what it verifies and signs, and [Encryption algorithms](#encryption-algorithms).
 
 JSON configuration keys match the Python library `oidc-caep-risc`. `signals` omitted or `true` keeps CAEP and RISC on. `signals: false` does not start the receiver, does not require transmitter metadata, and drops `ssf.read` and `ssf.manage` from the scope list after the default scopes are applied. `DEFAULT_SCOPES` still names those two scopes. The shipped demo leaves `signals` on (the key is omitted).
 
@@ -89,6 +89,10 @@ The PEP's key is its own. This library refuses a `pep.assertionKey` whose thumbp
 
 ## Signature algorithms
 
+What the library verifies, then what it signs itself. What it encrypts is under [Encryption algorithms](#encryption-algorithms).
+
+### Verified
+
 `VerifyCompactJWS` (Security Event Tokens) and the ID token validator (ID tokens and signed UserInfo responses) verify exactly these. The ID token allow-list `idTokenSigningAlgs` defaults to `["RS256"]`; every name on it must also be advertised by the provider.
 
 | Algorithm | Kind | Verified on | Notes |
@@ -128,6 +132,27 @@ The PEP's key is its own. This library refuses a `pep.assertionKey` whose thumbp
 - **`at_hash`, `c_hash`, `s_hash`.** The hash comes from an explicit per-algorithm table (`idTokenClaimHashes` in `idtoken.go`), never from the digits in the name: SHA-256/384/512 for RS/PS/ES/HS by their size, SHA-256 for ES256K, SHA-512 for EdDSA on either curve and for `Ed25519`, ML-DSA-44 SHA-256, ML-DSA-65 SHA-384, ML-DSA-87 SHA-512, SLH-DSA SHA-256, ML-DSA-44-ES256 and ML-DSA-65-ES256 SHA-256, ML-DSA-65-ES384 and ML-DSA-87-ES384 SHA-384, the Ed25519 composites SHA-512, ML-DSA-87-Ed448 SHAKE256 with 114 octets of output.
 - **Runtime.** Go 1.27 or later (`go.mod`): RSA, ECDSA, Ed25519, HMAC and ML-DSA (`crypto/mldsa`) are the standard library's. Ed448 and SLH-DSA come from [`github.com/cloudflare/circl`](https://github.com/cloudflare/circl) v1.6.5 (BSD-3-Clause), secp256k1 from [`github.com/decred/dcrd/dcrec/secp256k1/v4`](https://github.com/decred/dcrd) v4.4.1 (ISC); the standard library has neither.
 - **Interop.** `testdata/sig-interop` holds vectors produced by iya-sts's own signer (data only). `sig_vectors_test.go` runs every one through the Security Event Token receiver and the ID token signature check, and `TestEveryListedJWSAlgorithmHasAPassingVector` fails when an algorithm on an allow-list has no vector that verifies.
+
+### Signed by the library
+
+The library signs two things: the `private_key_jwt` client assertion and the DPoP proof. It builds no request object (JAR): with PAR it pushes the plain authorization parameters as a form, and the authorization request carries `client_id` and `request_uri` only. It signs nothing for Shared Signals. The `iyapep` build tag adds only the embedded PEP's own signatures (last row).
+
+| What is signed | Algorithms offered | Default | Key types / sizes | How it is chosen (config option) |
+|---|---|---|---|---|
+| `private_key_jwt` client assertion (RFC 7523: header `alg`, `typ` `JWT`, no `kid`; `iss` = `sub` = the client ID, `aud` = the provider's `issuer`, a random UUID v4 `jti`, `iat`, `exp` 60 s later). Sent to the token endpoint (code, refresh, client credentials) and the PAR endpoint. | `RS256`, `RS384`, `RS512` (RSASSA-PKCS1-v1_5), `PS256`, `PS384`, `PS512` (RSASSA-PSS, salt the hash length), `ES256`, `ES384`, `ES512` (ECDSA, fixed-width `r \|\| s`), `EdDSA` and `Ed25519` (both Ed25519) | `RS256` | PEM PKCS#8, PKCS#1 (`RSA PRIVATE KEY`) or SEC 1 (`EC PRIVATE KEY`). RS/PS: an RSA key; the library sets no minimum of its own (Go's `crypto/rsa` refuses under 1024 bits), so use 2048 bits or more, as the provider will require. ES256/384/512: an EC key on P-256/P-384/P-521 respectively, the curve must match. EdDSA/Ed25519: an Ed25519 key. Not offered: `ES256K`, Ed448, ML-DSA, SLH-DSA and the composites (the key cannot be loaded), HS256/384/512. | `tokenEndpointAuthMethod: "private_key_jwt"`, `privateKey` (inline PEM, `file:`, `env:`, or a path), `privateKeyAlg`. A key that does not fit `privateKeyAlg`, or an algorithm not offered, fails at creation. |
+| DPoP proof (RFC 9449: `typ` `dpop+jwt`, `jwk`, `jti`, `htm`, `htu`, `iat`, the origin's latest `nonce`, and `ath` on resource requests) | `ES256` only | `ES256` | EC P-256: generated at creation and held in memory, or `dpopKey` as PEM (PKCS#8 or SEC 1) | `dpop` (`auto`: only when the provider lists `ES256` in `dpop_signing_alg_values_supported`; `always`: creation fails otherwise; `never`), `dpopKey`. |
+| The embedded PEP's RFC 7523 assertion and its DPoP proofs (build tag `iyapep`; signed by `github.com/rcbj/iya-pep-go`, not by this library's code) | `ES256` for an EC P-256 key, `RS256` for an RSA key | follows the key | EC P-256, or RSA of 2048 bits or more | `pep.assertionKey`. Creation refuses the `private_key_jwt` key or the DPoP key here (JWK thumbprint). [docs/remote-pep.md](docs/remote-pep.md) has the detail. |
+
+## Encryption algorithms
+
+This library performs no encryption or decryption. It neither sends nor accepts JWE: an ID token, a signed UserInfo response (`application/jwt`) or a Security Event Token must be a three-part compact JWS, so a five-part JWE fails as malformed, whatever `alg`/`enc` it names. It publishes no encryption key and asks for no `id_token_encrypted_response_alg`, `userinfo_encrypted_response_alg` or `request_object_encryption_alg`. Tokens in the session cache are held in memory as they arrived, not encrypted. TLS is the platform's: Go's `crypto/tls` through `net/http`, TLS 1.2 or later when `tlsCa` names the provider's chain.
+
+| Direction | What | Key management | Content encryption | Refused | Config |
+|---|---|---|---|---|---|
+| Encrypt | nothing | — | — | — | — |
+| Decrypt | nothing | — | — | every JWE (five-part token) | — |
+
+**Other cryptography:** PKCE `S256` only (`CodeChallengeS256`; the provider must list `S256` if it lists any method); DPoP `ath` = base64url(SHA-256(access token)); the DPoP key's JWK thumbprint (RFC 7638, SHA-256), sent as `dpop_jkt`; `state`, `nonce`, the PKCE verifier and a generated session handle are 32 octets from `crypto/rand`, base64url (`RandomToken`); the assertion and DPoP `jti` are random UUID v4s; authorization codes already redeemed are remembered for 10 minutes by their SHA-256 (hex), not in clear; `state`, `nonce` and the hash claims are compared in constant time (`hmac.Equal`); HMAC ID tokens are checked with `crypto/hmac` (see [Verified](#verified)). The library sets no cookie: the demo's session cookie is the demo's.
 
 ## Goroutine safety
 
