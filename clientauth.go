@@ -108,13 +108,18 @@ func ApplyClientAuth(config map[string]any, key any, body map[string]string, hea
 		}
 		alg := sprint(config["privateKeyAlg"])
 		if alg == "" {
-			alg = "RS256"
+			signer, err := signerOf(key)
+			if err != nil {
+				return err
+			}
+			alg = signer.defaultAlg()
 		}
 		now := time.Now().Unix()
 		header := struct {
 			Alg string `json:"alg"`
 			Typ string `json:"typ"`
-		}{Alg: alg, Typ: "JWT"}
+			Kid string `json:"kid,omitempty"`
+		}{Alg: alg, Typ: "JWT", Kid: sprint(config["privateKeyKid"])}
 		claims := struct {
 			Iss string `json:"iss"`
 			Sub string `json:"sub"`

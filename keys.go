@@ -9,12 +9,9 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/hmac"
-	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/sha512"
-	"crypto/x509"
-	"encoding/pem"
 	"hash"
 	"math/big"
 )
@@ -130,51 +127,83 @@ func algForCurve(curve elliptic.Curve) string {
 	}
 }
 
+// LoadPrivateKey reads a private key (PEM: PKCS #8, SEC 1 or PKCS #1; or a
+// private JWK) that must be able to sign alg. RSA keys under 2048 bits, EC
+// curves other than P-256, P-384, P-521 and secp256k1 (named by OID) and
+// X25519/X448 keys are refused. The result is *rsa.PrivateKey,
+// *ecdsa.PrivateKey or ed25519.PrivateKey for those types, and the library's
+// own key type for ES256K, Ed448 and the post-quantum algorithms; SignJWS
+// takes any of them.
 func LoadPrivateKey(pemText, alg string) (any, error) {
 	spec, ok := algSpecs[alg]
 	if !ok || spec.mode == "hmac" {
 		return nil, fmtErr("config", "the private key could not be read as %s: unsupported algorithm", alg)
 	}
-	block, _ := pem.Decode([]byte(pemText))
-	if block == nil {
-		return nil, fmtErr("config", "the private key could not be read as %s: not a PEM key", alg)
-	}
-	key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	key, err := loadSigningKey(pemText, alg, nil, "the private key")
 	if err != nil {
-		if pkcs1, pkcsErr := x509.ParsePKCS1PrivateKey(block.Bytes); pkcsErr == nil {
-			key = pkcs1
-			err = nil
-		} else if ec, ecErr := x509.ParseECPrivateKey(block.Bytes); ecErr == nil {
-			key = ec
-			err = nil
-		}
+		return nil, err
 	}
-	if err != nil {
-		return nil, errCause("config", "the private key could not be read as "+alg+": "+err.Error(), err)
+	if goKey := key.goKey(); goKey != nil {
+		return goKey, nil
 	}
-	switch spec.kty {
-	case "RSA":
-		if _, ok := key.(*rsa.PrivateKey); ok {
-			return key, nil
-		}
-	case "EC":
-		if ec, ok := key.(*ecdsa.PrivateKey); ok && algForCurve(ec.Curve) == alg {
-			return key, nil
-		}
-	case "OKP":
-		if _, ok := key.(ed25519.PrivateKey); ok {
-			return key, nil
-		}
-	}
-	return nil, fmtErr("config", "the private key could not be read as %s: key type does not match %s", alg, alg)
+	return key, nil
 }
 
+// loadSigningKey reads a signing key and checks that it can sign alg (or
+// chooses its default when alg is empty), and that advertised, when not nil,
+// lists it.
+func loadSigningKey(text, alg string, advertised []string, what string) (*signingKey, error) {
+	key, err := parseSigningKey(text)
+	if err != nil {
+		shown := alg
+		if shown == "" {
+			shown = "a signing key"
+		}
+		return nil, errCause("config", what+" could not be read as "+shown+": "+err.Error(), err)
+	}
+	if _, err := key.chooseAlg(alg, advertised); err != nil {
+		return nil, errCause("config", what+": "+err.Error(), err)
+	}
+	return key, nil
+}
+
+// signerOf turns a key SignJWS was given into the library's signing key.
+func signerOf(key any) (*signingKey, error) {
+	switch k := key.(type) {
+	case *signingKey:
+		return k, nil
+	case *rsa.PrivateKey:
+		return signingKeyFromRSA(k)
+	case *ecdsa.PrivateKey:
+		if algForCurve(k.Curve) == "" {
+			return nil, errCode("protocol", "the EC key's curve is not P-256, P-384 or P-521")
+		}
+		return &signingKey{kind: keyKindEC, ec: k}, nil
+	case ed25519.PrivateKey:
+		return &signingKey{kind: keyKindEd25519, ed: k}, nil
+	}
+	return nil, errCode("protocol", "the key cannot sign")
+}
+
+// SignJWS signs a JWS signing input with alg: HMAC with a []byte secret, or
+// any key LoadPrivateKey returns (the key must fit alg).
 func SignJWS(key any, alg string, input []byte) ([]byte, error) {
 	spec, ok := algSpecs[alg]
 	if !ok {
 		return nil, fmtErr("protocol", "the client assertion could not be signed: unsupported algorithm")
 	}
-	sig, err := signRaw(key, spec, input)
+	if spec.mode == "hmac" {
+		sig, err := signRaw(key, spec, input)
+		if err != nil {
+			return nil, errCause("protocol", "the client assertion could not be signed: "+err.Error(), err)
+		}
+		return sig, nil
+	}
+	signer, err := signerOf(key)
+	if err != nil {
+		return nil, errCause("protocol", "the client assertion could not be signed: "+err.Error(), err)
+	}
+	sig, err := signer.sign(alg, input)
 	if err != nil {
 		return nil, errCause("protocol", "the client assertion could not be signed: "+err.Error(), err)
 	}
@@ -182,48 +211,17 @@ func SignJWS(key any, alg string, input []byte) ([]byte, error) {
 }
 
 func signRaw(key any, spec algSpec, input []byte) ([]byte, error) {
-	switch spec.mode {
-	case "hmac":
-		secret, ok := key.([]byte)
-		if !ok {
-			return nil, errCode("protocol", "hmac key is not bytes")
-		}
-		_, fn := hashOf(spec.hash)
-		mac := hmac.New(fn, secret)
-		mac.Write(input)
-		return mac.Sum(nil), nil
-	case "pkcs1", "pss":
-		priv, ok := key.(*rsa.PrivateKey)
-		if !ok {
-			return nil, errCode("protocol", "not an RSA key")
-		}
-		ch, _ := hashOf(spec.hash)
-		sum := digest(spec.hash, input)
-		if spec.mode == "pkcs1" {
-			return rsa.SignPKCS1v15(rand.Reader, priv, ch, sum)
-		}
-		return rsa.SignPSS(rand.Reader, priv, ch, sum, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: ch})
-	case "p1363":
-		priv, ok := key.(*ecdsa.PrivateKey)
-		if !ok {
-			return nil, errCode("protocol", "not an EC key")
-		}
-		sum := digest(spec.hash, input)
-		r, s, err := ecdsa.Sign(rand.Reader, priv, sum)
-		if err != nil {
-			return nil, err
-		}
-		size := curveSize(priv.Curve)
-		return concatRS(r, s, size), nil
-	case "eddsa":
-		priv, ok := key.(ed25519.PrivateKey)
-		if !ok {
-			return nil, errCode("protocol", "not an Ed25519 key")
-		}
-		return ed25519.Sign(priv, input), nil
-	default:
+	if spec.mode != "hmac" {
 		return nil, errCode("protocol", "unsupported algorithm")
 	}
+	secret, ok := key.([]byte)
+	if !ok {
+		return nil, errCode("protocol", "hmac key is not bytes")
+	}
+	_, fn := hashOf(spec.hash)
+	mac := hmac.New(fn, secret)
+	mac.Write(input)
+	return mac.Sum(nil), nil
 }
 
 func concatRS(r, s *big.Int, size int) []byte {

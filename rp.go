@@ -96,7 +96,9 @@ type RelyingParty struct {
 	key      any
 	algs     []string
 	dpop     *dpopKey
-	mu       sync.Mutex
+	// decryption holds the private encryption keys (encryptionKeys).
+	decryption []*decryptionKey
+	mu         sync.Mutex
 	// jwksMu makes the key set's fetch single-flight: it guards jwks,
 	// jwksSet and jwksGen, and is held across the fetch, so a burst of
 	// verifications with an unknown kid fetches the set once.
@@ -183,16 +185,29 @@ func Create(config map[string]any) (*RelyingParty, error) {
 		return nil, errCode("discovery", "the provider does not advertise PKCE S256")
 	}
 	var key any
-	if pemText := sprint(config["privateKeyPem"]); pemText != "" {
-		alg := sprint(config["privateKeyAlg"])
-		if alg == "" {
-			alg = "RS256"
+	if pemText := sprint(config["privateKeyPem"]); pemText != "" && method == "private_key_jwt" {
+		// The algorithm follows the key; privateKeyAlg, when set, must fit
+		// the key and the provider's list when it advertises one.
+		advertised, listed := asStringList(metadata["token_endpoint_auth_signing_alg_values_supported"])
+		if !listed || len(advertised) == 0 {
+			advertised = nil
 		}
-		loaded, err := LoadPrivateKey(pemText, alg)
+		loaded, err := loadSigningKey(pemText, sprint(config["privateKeyAlg"]), advertised, "privateKey")
 		if err != nil {
 			return nil, err
 		}
+		alg, _ := loaded.chooseAlg(sprint(config["privateKeyAlg"]), advertised)
+		config["privateKeyAlg"] = alg
+		if sprint(config["privateKeyKid"]) == "" {
+			if kid := privateJWKKid(pemText); kid != "" {
+				config["privateKeyKid"] = kid
+			}
+		}
 		key = loaded
+	}
+	decryption, err := decryptionKeysFor(config)
+	if err != nil {
+		return nil, err
 	}
 	pinned := sprint(config["idTokenSignedResponseAlg"])
 	algs, err := AllowedIDTokenAlgorithms(stringList(metadata["id_token_signing_alg_values_supported"]), pinned, stringList(config["idTokenSigningAlgs"]))
@@ -229,6 +244,7 @@ func Create(config map[string]any) (*RelyingParty, error) {
 		config:       config,
 		metadata:     metadata,
 		key:          key,
+		decryption:   decryption,
 		algs:         algs,
 		dpop:         dpop,
 		embedded:     embedded,
@@ -240,24 +256,37 @@ func Create(config map[string]any) (*RelyingParty, error) {
 }
 
 // dpopFor is the DPoP key under the dpop setting, or nil when no proofs are
-// sent: never; auto when the provider does not advertise ES256 for DPoP.
-// always fails when it does not.
+// sent: never; auto when the provider advertises no DPoP algorithm, or does
+// not advertise ES256 for the generated key. always fails then. A dpopKey
+// (or dpopAlg) the provider's list does not admit fails in both modes.
 func dpopFor(config, metadata map[string]any) (*dpopKey, error) {
 	mode := sprint(config["dpop"])
 	if mode == "never" {
 		return nil, nil
 	}
 	advertised, listed := asStringList(metadata["dpop_signing_alg_values_supported"])
-	if !containsString(advertised, "ES256") {
+	if !listed || len(advertised) == 0 {
 		if mode != "always" {
 			return nil, nil
 		}
-		if !listed {
-			return nil, errCode("discovery", "dpop is always, and the provider does not advertise dpop_signing_alg_values_supported")
-		}
-		return nil, fmtErr("discovery", "dpop is always, and the provider does not advertise ES256 for DPoP (%s)", strings.Join(advertised, ", "))
+		return nil, errCode("discovery", "dpop is always, and the provider does not advertise dpop_signing_alg_values_supported")
 	}
-	return newDPoPKey(sprint(config["dpopKey"]))
+	key, err := newDPoPKey(sprint(config["dpopKey"]), sprint(config["dpopAlg"]), advertised)
+	if err != nil {
+		if oe, ok := err.(*OidcError); ok && oe.Code == "discovery" {
+			if sprint(config["dpopKey"]) != "" {
+				// A configured key the provider cannot accept is an error
+				// under auto too: the operator asked for that key.
+				return nil, errCode("discovery", "dpopKey: "+strings.Replace(strings.TrimPrefix(oe.Message, "DPoP: "), "the server does not accept", "the provider does not accept for DPoP", 1))
+			}
+			if mode != "always" {
+				return nil, nil
+			}
+			return nil, fmtErr("discovery", "dpop is always, and %s (the provider lists %s)", strings.TrimPrefix(oe.Message, "DPoP: "), strings.Join(advertised, ", "))
+		}
+		return nil, err
+	}
+	return key, nil
 }
 
 func copyConfig(in map[string]any) map[string]any {
@@ -612,6 +641,10 @@ func (rp *RelyingParty) EndSessionURL(opts EndSessionOptions) string {
 }
 
 func (rp *RelyingParty) idToken(token string, extra tokenChecks) (map[string]any, error) {
+	token, openErr := rp.openNested(token, extra.NotIDToken)
+	if openErr != nil {
+		return nil, openErr
+	}
 	checks, generation := rp.checksAt(extra)
 	claims, err := ValidateIDToken(token, checks)
 	if err == nil {
