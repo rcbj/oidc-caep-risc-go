@@ -15,6 +15,8 @@ WORKDIR /src
 # (the PEP tests). A missing module fails the build; no PEP test is skipped.
 COPY go.mod go.sum ./
 COPY *.go ./
+# The signature interop vectors sig_vectors_test.go reads.
+COPY testdata testdata
 COPY scripts scripts
 COPY demo/main.go demo/main_test.go demo/flow_test.go demo/pep.go demo/pep_off.go demo/oidc.json demo/
 COPY demo/public demo/public

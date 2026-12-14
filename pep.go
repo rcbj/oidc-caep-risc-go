@@ -159,6 +159,12 @@ func refuseSharedKey(embedded *pep.Pep, privatePEM string, dpop *dpopKey) error 
 	if thumb == "" {
 		return nil
 	}
+	if strings.HasPrefix(strings.TrimSpace(privatePEM), "{") {
+		// A private JWK: compare its PKCS #8 form.
+		if key, err := parseSigningKey(privatePEM); err == nil {
+			privatePEM, _ = key.privatePEM()
+		}
+	}
 	if strings.TrimSpace(privatePEM) != "" {
 		if own, ok := pep.PEMThumbprint(privatePEM); ok && own == thumb {
 			return errCode("config", ownKeyMessage)

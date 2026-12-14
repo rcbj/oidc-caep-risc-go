@@ -6,7 +6,7 @@ A confidential OpenID Connect relying party for a traditional Go application, an
 
 The license is the MIT License in `LICENSE`. A release happens when the library's files changed since the last release's tag: `release.yml` takes one patch above the highest published version, publishes it, and creates the matching tag and GitHub Release. A change to tests, the demo, or the docs releases nothing. To choose a version or start a new minor, raise `VERSION`; the version is stamped in CI and is not committed, so the manifests can trail what is published. `develop` and `main` are the branches the test workflow runs.
 
-Go 1.27. Cryptography is the standard library.
+Go 1.27. Cryptography is the standard library, plus `github.com/cloudflare/circl` (Ed448, SLH-DSA, ML-KEM-512, X448 HPKE) and decred `secp256k1`.
 
 ## Layout
 
@@ -34,7 +34,7 @@ Keep the transaction (`State`, nonce, code verifier, `ACRValues`) until the brow
 
 Shared with the six sibling libraries: same JSON keys, same defaults. `applySettings` (`config.go`) is the one place the defaults and the redirect rule live; `ResolveConfig` and `Create` both call it, so a client created directly gets what a file gets. Keys: `par` and `dpop` (`auto`/`always`/`never`), `dpopKey`, `idTokenSigningAlgs` (default `["RS256"]`, intersected with what the provider advertises, `none` never), `idTokenSignedResponseAlg` (one pinned alg), `requireIdTokenTypAndAtHash` (default true), `acrValues`, `clockToleranceSec` 30, `maxIdTokenAgeSec` 600. Redirect URIs: https, or http on `localhost`, `127.0.0.1`, `[::1]`; `allowInsecure` does not widen that, and `AuthorizeOptions.RedirectURI` is checked too. `require_pushed_authorization_requests` forces PAR.
 
-DPoP is `dpop.go`: an ES256 key (generated in memory, or `dpopKey`), proofs on PAR and token requests (`postForm`) and on resource calls (`resourceSend`: UserInfo, `ResourceRequest`, the SSF receiver with `ReceiverOptions.Client`), one retry on `use_dpop_nonce`, the latest nonce per origin. `token()` refuses a `token_type` that does not match whether a proof was sent.
+DPoP is `dpop.go`: an ES256 key generated in memory, or `dpopKey` of any type `signkeys.go` signs with except Ed448 (rcbj/iya-sts#2708) with `dpopAlg`, checked against `dpop_signing_alg_values_supported`, proofs on PAR and token requests (`postForm`) and on resource calls (`resourceSend`: UserInfo, `ResourceRequest`, the SSF receiver with `ReceiverOptions.Client`), one retry on `use_dpop_nonce`, the latest nonce per origin. `token()` refuses a `token_type` that does not match whether a proof was sent.
 
 The session cache is `sessions.go`: `CompleteSession`, `SessionAccessToken` (refresh at 30 s or less left; a failed refresh deletes the entry, error code `session`), `RemoveSession`, a replaceable `SessionStore`. The demo uses it, and its receiver passes `Client: rp`.
 
@@ -79,6 +79,14 @@ docker compose up --build
 A loopback redirect follows `PORT` in the running server and in `scripts/configure_iya_sts.py`. Any other host is left as written. An explicit `--public-url` or a non-empty `PUBLIC_URL` replaces the origin and keeps the path. The running container's `PORT` wins over the shell's when the script registers the application. `pollIntervalMs` is a millisecond pause, not a port.
 
 Open `http://127.0.0.1:$PORT` after the provider is up. Do not bind port 3000 or 8081 while another demo or iya-sts is already using them.
+
+## Signature algorithms
+
+HMAC ID tokens (HS256/384/512, only when named) need a client secret of at least the hash's output, 32/48/64 octets (RFC 7518 section 3.2): `hmacSecretLongEnough` in `idtoken.go` refuses a shorter one with the `signature` error before any MAC is computed, counting octets, and `TestHMACIDTokenNeedsASecretAsLongAsTheHash` covers one octet short and exactly long enough. Node and C do the same. A client registered with a short secret must be given a new one.
+
+`sigalgs.go` holds ES256K, Ed448, ML-DSA, SLH-DSA and the composite ML-DSA verification (shared, word for word apart from the package line, with the other Go auth libraries). `jwkFitsAlg` decides which JWKs may verify an algorithm. A new algorithm goes on the allow-list only with a vector in `testdata/sig-interop` that verifies; `sig_vectors_test.go` fails otherwise. README *Signature algorithms* (also the docs site's home page, which pages.yml builds from README) is the one list: a table naming every algorithm, with the notes on composites, keys, refusals, the HMAC secret minimum, the hash-claim table, runtime and interop vectors; keep it in step with `algSpecs` and `SupportedJWSAlgs`, and `TestEveryListedJWSAlgorithmHasAPassingVector` holds it. The ID token hash claims (`at_hash`, `c_hash`, `s_hash`) take their hash from the explicit table `idTokenClaimHashes`, never from the digits in the algorithm name; `hashclaim_test.go` tests every row.
+
+README *Signature algorithms* also has `### Signed by the library`, then *Encryption algorithms* and the *Other cryptography* line (#58, updated by #60). #60: the library signs the `private_key_jwt` assertion (`ApplyClientAuth` → `compactJWS` → `SignJWS`, key from `loadSigningKey` in `rp.go`'s `Create`, `privateKeyAlg` checked against the key and `token_endpoint_auth_signing_alg_values_supported`, `privateKeyKid`) and DPoP proofs (`dpopKey.proof`) with every algorithm iya-sts accepts: `signkeys.go` (shared, apart from the package line, with gnap-caep-risc-go) loads PKCS #8/SEC 1/PKCS #1/private JWK keys, refuses RSA < 2048, curves other than P-256/384/521/secp256k1 (by OID) and X25519/X448, and signs RS*/PS*/ES*/ES256K/EdDSA/ML-DSA/SLH-DSA/the seven composites. It decrypts JWE ID Tokens and UserInfo (`jwe.go`, `jwe_rp.go`: RSA-OAEP-256, ECDH-ES(+KW), ML-KEM(+KW) with KMAC256, every HPKE suite iya-sts offers; CBC only with `allowCbcJwe`; nested JWS required; one uniform error) with `encryptionKeys`; `EncryptionJWKS` and `GenerateEncryptionKey` serve registration. `TestJWEVectors` (vectors in `testdata/outbound/jwe`), `TestSignVerifyEveryOfferedAlgorithm` and `oidc_signing_test.go` hold it; `OUTBOUND_ARTIFACTS=<dir>` writes iya-sts harness input (run it locally, CI cannot). With `-tags iyapep` iya-pep-go signs the PEP's own assertion and proofs (ES256 or RS256). It builds no request object. Change those sections when any of this code changes.
 
 ## Releases
 

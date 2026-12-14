@@ -6,6 +6,7 @@ package oidc
 import (
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/sha3"
 	"crypto/sha512"
 	"strings"
 	"time"
@@ -25,19 +26,40 @@ func sameText(left, right string) bool {
 	return hmac.Equal(a, b)
 }
 
-// HashClaim is the left half of the digest the algorithm names, base64url, no padding.
+// idTokenClaimHashes names the hash behind at_hash, c_hash and s_hash for
+// each ID token algorithm. OIDC Core 3.1.3.6 defines it for the registered
+// algorithms; for the post-quantum and composite ones no standard does, so
+// this is the hash iya-sts uses. An explicit table, never a rule on the digits
+// in the name (that would give ML-DSA-65, ML-DSA-87 and the Ed25519
+// composites the wrong hash). Anything not listed is SHA-256.
+var idTokenClaimHashes = map[string]string{
+	"RS256": "sha256", "PS256": "sha256", "ES256": "sha256", "HS256": "sha256", "ES256K": "sha256",
+	"RS384": "sha384", "PS384": "sha384", "ES384": "sha384", "HS384": "sha384",
+	"RS512": "sha512", "PS512": "sha512", "ES512": "sha512", "HS512": "sha512",
+	// EdDSA is SHA-512 on Ed25519 and Ed448 alike; iya-sts does not switch
+	// on the curve. Ed25519 (RFC 9864) keeps the SHA-512 it always had here.
+	"EdDSA": "sha512", "Ed25519": "sha512",
+	"ML-DSA-44": "sha256", "ML-DSA-65": "sha384", "ML-DSA-87": "sha512",
+	"SLH-DSA-SHA2-128s": "sha256", "SLH-DSA-SHAKE-128s": "sha256",
+	"ML-DSA-44-ES256": "sha256", "ML-DSA-65-ES256": "sha256",
+	"ML-DSA-65-ES384": "sha384", "ML-DSA-87-ES384": "sha384",
+	"ML-DSA-44-Ed25519": "sha512", "ML-DSA-65-Ed25519": "sha512",
+	"ML-DSA-87-Ed448": "shake256-114",
+}
+
+// HashClaim is the left half of the digest the algorithm's ID token hash
+// (idTokenClaimHashes) gives, base64url, no padding.
 func HashClaim(value, alg string) string {
 	var sum []byte
-	switch {
-	case alg == "EdDSA" || alg == "Ed25519":
-		full := sha512.Sum512([]byte(value))
-		sum = full[:]
-	case strings.Contains(alg, "384"):
+	switch idTokenClaimHashes[alg] {
+	case "sha384":
 		full := sha512.Sum384([]byte(value))
 		sum = full[:]
-	case strings.Contains(alg, "512"):
+	case "sha512":
 		full := sha512.Sum512([]byte(value))
 		sum = full[:]
+	case "shake256-114":
+		sum = sha3.SumSHAKE256([]byte(value), 114)
 	default:
 		full := sha256.Sum256([]byte(value))
 		sum = full[:]
@@ -87,8 +109,7 @@ func decodePart(token string, index int, what string) (map[string]any, error) {
 }
 
 func candidates(jwks []map[string]any, alg, kid string) []map[string]any {
-	spec, ok := algSpecs[alg]
-	if !ok {
+	if _, ok := algSpecs[alg]; !ok {
 		return nil
 	}
 	var found []map[string]any
@@ -96,7 +117,8 @@ func candidates(jwks []map[string]any, alg, kid string) []map[string]any {
 		if kid != "" && sprint(jwk["kid"]) != kid {
 			continue
 		}
-		if sprint(jwk["kty"]) != spec.kty {
+		// The key type, curve and (for AKP) bound algorithm must fit alg.
+		if !jwkFitsAlg(alg, jwk) {
 			continue
 		}
 		if use, ok := jwk["use"]; ok && use != nil && sprint(use) != "" && sprint(use) != "sig" {
@@ -110,6 +132,27 @@ func candidates(jwks []map[string]any, alg, kid string) []map[string]any {
 	return found
 }
 
+// hmacSecretLongEnough refuses a client secret shorter than the hash output of the HMAC
+// algorithm (32, 48 or 64 octets for HS256/384/512), as RFC 7518 section 3.2 requires. It is
+// checked before any MAC is computed; the length is of the secret's octets.
+func hmacSecretLongEnough(secret, alg string) error {
+	need := 0
+	switch alg {
+	case "HS256":
+		need = 32
+	case "HS384":
+		need = 48
+	case "HS512":
+		need = 64
+	default:
+		return nil
+	}
+	if len(secret) < need {
+		return fmtErr("signature", "the ID token was refused: the client secret is %d octets; %s needs at least %d (RFC 7518 section 3.2)", len(secret), alg, need)
+	}
+	return nil
+}
+
 func signatureOK(token, alg string, jwks []map[string]any, secret string) (bool, error) {
 	parts := strings.Split(token, ".")
 	signing := []byte(parts[0] + "." + parts[1])
@@ -118,6 +161,9 @@ func signatureOK(token, alg string, jwks []map[string]any, secret string) (bool,
 		return false, errCause("signature", "the ID token is not a compact JWS: "+err.Error(), err)
 	}
 	if strings.HasPrefix(alg, "HS") {
+		if err := hmacSecretLongEnough(secret, alg); err != nil {
+			return false, err
+		}
 		return VerifySignature([]byte(secret), alg, signing, sig), nil
 	}
 	header, err := decodePart(token, 0, "header")

@@ -1,6 +1,6 @@
 # oidc-caep-risc-go
 
-A confidential OpenID Connect relying party for a traditional Go application, and a CAEP and RISC receiver on one Shared Signals poll stream. Authorization Code with PKCE (S256) is required. Client authentication is `client_secret_basic`, `client_secret_post`, or `private_key_jwt`. A public client (`tokenEndpointAuthMethod` `"none"`) is refused. The library uses the Go standard library for HTTP, JSON, and RSA signatures.
+A confidential OpenID Connect relying party for a traditional Go application, and a CAEP and RISC receiver on one Shared Signals poll stream. Authorization Code with PKCE (S256) is required. Client authentication is `client_secret_basic`, `client_secret_post`, or `private_key_jwt`. A public client (`tokenEndpointAuthMethod` `"none"`) is refused. The library uses the Go standard library for HTTP, JSON and most signatures, plus `cloudflare/circl` and `decred/dcrd` secp256k1 for the algorithms the standard library lacks; see [Signature algorithms](docs/algorithms.md#signature-algorithms) for what it verifies and signs, and [Encryption algorithms](docs/algorithms.md#encryption-algorithms).
 
 JSON configuration keys match the Python library `oidc-caep-risc`. `signals` omitted or `true` keeps CAEP and RISC on. `signals: false` does not start the receiver, does not require transmitter metadata, and drops `ssf.read` and `ssf.manage` from the scope list after the default scopes are applied. `DEFAULT_SCOPES` still names those two scopes. The shipped demo leaves `signals` on (the key is omitted).
 
@@ -39,9 +39,14 @@ The same defaults and rules apply whether the client is loaded with `FromFile` /
 | Key | Default | Meaning |
 |---|---|---|
 | `par` | `auto` | `auto` pushes the authorization request when the provider has a PAR endpoint; `always` fails at creation without one; `never` does not push. When the provider's metadata says `require_pushed_authorization_requests: true`, `never` fails at creation and `auto` always pushes. |
-| `dpop` | `auto` | DPoP (RFC 9449). `auto` uses it when the provider's `dpop_signing_alg_values_supported` lists ES256; `always` fails at creation when it does not; `never` sends no proofs. |
-| `dpopKey` | none | A PEM ES256 (P-256) private key (inline, `file:`, `env:`, or a path in a configuration file). Without it the client generates a key when it is created and holds it in memory only. Name one when several processes share sign-ins. |
-| `idTokenSigningAlgs` | `["RS256"]` | The ID token algorithm allow-list. Each algorithm must also be advertised by the provider (the others are dropped; none left fails at creation). `none` is never accepted. A symmetric algorithm (`HS256`...) is accepted only when it is named here. |
+| `dpop` | `auto` | DPoP (RFC 9449). `auto` uses it when the provider's `dpop_signing_alg_values_supported` lists the key's algorithm (ES256 for the generated key); `always` fails at creation when it does not; `never` sends no proofs. A configured `dpopKey` or `dpopAlg` the provider does not list fails at creation under `auto` too. |
+| `dpopKey` | none | The DPoP private key: PEM or a private JWK (inline, `file:`, `env:`, or a path in a configuration file), of any type listed under [Signed by the library](docs/algorithms.md#signed-by-the-library) except Ed448 (refused until [rcbj/iya-sts#2708](https://github.com/rcbj/iya-sts/issues/2708)). Without it the client generates a P-256 key when it is created and holds it in memory only. Name one when several processes share sign-ins. |
+| `dpopAlg` | the key's | The DPoP algorithm, among those the key signs (an RSA key: `RS*`/`PS*`). |
+| `privateKey`, `privateKeyAlg`, `privateKeyKid` | the key's algorithm; the JWK's `kid` | The `private_key_jwt` key (PEM or private JWK), the assertion's `alg` (must fit the key and, when the provider lists `token_endpoint_auth_signing_alg_values_supported`, be on it; without it the key decides: RSA `RS256`, EC its curve's `ES*`, an AKP key its `alg`), and the `kid` the assertion header carries (none unless set or the JWK has one). |
+| `encryptionKeys` | none | The client's private encryption keys: a JWK Set or a list of private JWKs (inline, or `file:`/`env:`/a path to a JWK Set), each with a `kid` and `use` `enc` or none. With them an encrypted (five-part) ID Token or UserInfo response is decrypted; see [Encryption algorithms](docs/algorithms.md#encryption-algorithms). `EncryptionJWKS()` is the public set to register; `GenerateEncryptionKey(alg, kid)` makes one. |
+| `allowCbcJwe` | `false` | Admit `A128CBC-HS256`, `A192CBC-HS384` and `A256CBC-HS512` content encryption (iya-sts's `crypto.allowCbcJwe`). |
+| `idTokenEncryptedResponseAlg`/`Enc`, `userinfoEncryptedResponseAlg`/`Enc` | none | When set, the registered pair the JWE must use. |
+| `idTokenSigningAlgs` | `["RS256"]` | The ID token algorithm allow-list. Each algorithm must also be advertised by the provider (the others are dropped; none left fails at creation). `none` is never accepted. A symmetric algorithm (`HS256`...) is accepted only when it is named here, and the client secret must be at least 32/48/64 octets for HS256/384/512. The algorithms are listed under [Signature algorithms](docs/algorithms.md#signature-algorithms). |
 | `idTokenSignedResponseAlg` | none | One pinned algorithm; it replaces the allow-list and must be advertised. |
 | `requireIdTokenTypAndAtHash` | `true` | The ID token header must carry `typ` `JWT` or `application/jwt` (any case), and when the token response carries an access token the ID token must carry a matching `at_hash`. `false` checks each only when present. |
 | `acrValues` | none | A list (or a space-separated string). When set, or when `AuthorizeOptions.ACRValues` is given, the request carries `acr_values`, the transaction keeps them (`Transaction.ACRValues`), and the ID token from the code exchange must carry an `acr` that is one of them. A refresh does not re-check `acr`. |
@@ -86,6 +91,10 @@ _ = decision.HTTPStatus()
 The PEP's key is its own. This library refuses a `pep.assertionKey` whose thumbprint equals the `private_key_jwt` key or the DPoP key. It holds no Shared Signals TLS client key. `docs/remote-pep.md` is the setup: `scripts/configure_iya_sts.py --pep` (a bare `--pep` is local), the catalogue row, and the demo's `GET /attribute-protected` and `GET /orders/42`.
 
 **The PEP is optional, and compiled only with the `iyapep` build tag** (`go build -tags iyapep`), as Rust's library has an optional `pep` feature. Without the tag nothing links `github.com/rcbj/iya-pep-go`, `rp.Pep()`, `rp.Decide` and `rp.DecideSession` do not exist, and a configuration with a `pep` section is refused at load: `pep is configured, and this build has no embedded PEP: build with -tags iyapep (github.com/rcbj/iya-pep-go)`. `go.mod` requires the module by its released version (`v0.1.0`), never by a commit. The Docker test stage runs the suite without the tag and with it, the demo image is built with it, and the PEP tests do not skip.
+
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md).
 
 ## Goroutine safety
 

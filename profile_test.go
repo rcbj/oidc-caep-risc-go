@@ -213,10 +213,12 @@ func TestDPoPKeyFromPEM(t *testing.T) {
 		t.Fatal("a generated key repeated")
 	}
 	p384, _ := ecPEM(t, elliptic.P384())
+	// A P-384 or RSA key signs ES384 / RS256, which this provider does not
+	// list for DPoP.
 	_, err := Create(stub.config(map[string]any{"dpopKey": p384}))
-	wantErr(t, err, "P-256")
+	wantErr(t, err, "ES384")
 	_, err = Create(stub.config(map[string]any{"dpopKey": clientPEM}))
-	wantErr(t, err, "P-256")
+	wantErr(t, err, "RS256")
 
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "dpop.pem"), []byte(pemText), 0o600); err != nil {

@@ -8,66 +8,66 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/x509"
-	"encoding/pem"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 )
 
-// dpopKey is the relying party's DPoP (RFC 9449) key: ES256 on P-256. It is
-// generated when the client is created and held in memory only, unless the
-// configuration names one (dpopKey) so several processes share it.
+// dpopKey is the relying party's DPoP (RFC 9449) key. Without dpopKey it is a
+// P-256 key generated when the client is created, held in memory only, and
+// signs ES256. dpopKey names a key of any type the library signs with (PEM
+// or private JWK), so several processes can share it; dpopAlg chooses among
+// the algorithms that key signs.
 type dpopKey struct {
-	private *ecdsa.PrivateKey
+	private *signingKey
+	alg     string
 	jwk     map[string]string
 	jkt     string
 	pem     string
 }
 
-func newDPoPKey(pemText string) (*dpopKey, error) {
-	var private *ecdsa.PrivateKey
-	stored := pemText
-	if pemText != "" {
-		if !strings.Contains(pemText, "-----BEGIN") {
-			return nil, errCode("config", "dpopKey must be a PEM private key (or file:, env:, or a path in a configuration file)")
+// dpopEd448Defect is the iya-sts issue that refuses Ed448 DPoP proofs.
+const dpopEd448Defect = "rcbj/iya-sts#2708"
+
+func newDPoPKey(text, alg string, advertised []string) (*dpopKey, error) {
+	var private *signingKey
+	stored := text
+	if strings.TrimSpace(text) != "" {
+		trimmed := strings.TrimSpace(text)
+		if !strings.Contains(trimmed, "-----BEGIN") && !strings.HasPrefix(trimmed, "{") {
+			return nil, errCode("config", "dpopKey must be a PEM private key or a private JWK (or file:, env:, or a path in a configuration file)")
 		}
-		loaded, err := LoadPrivateKey(pemText, "ES256")
+		loaded, err := loadSigningKey(text, alg, nil, "dpopKey")
 		if err != nil {
-			return nil, errCause("config", "dpopKey must be an ES256 (P-256) private key: "+err.Error(), err)
+			return nil, err
 		}
-		private = loaded.(*ecdsa.PrivateKey)
+		private = loaded
 	} else {
+		if alg != "" && alg != "ES256" {
+			return nil, fmtErr("config", "dpopAlg %s needs a dpopKey; the generated DPoP key is P-256 (ES256)", alg)
+		}
 		generated, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
 			return nil, errCause("config", "the DPoP key could not be generated: "+err.Error(), err)
 		}
-		private = generated
-		pkcs8, err := x509.MarshalPKCS8PrivateKey(private)
-		if err != nil {
-			return nil, errCause("config", "the DPoP key could not be generated: "+err.Error(), err)
-		}
-		stored = string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8}))
+		private = &signingKey{kind: keyKindEC, ec: generated}
 	}
-	public, err := private.PublicKey.ECDH()
+	if private.kind == keyKindEd448 {
+		return nil, errCode("config", "dpopKey is an Ed448 key: iya-sts refuses EdDSA DPoP proofs on Ed448 until "+dpopEd448Defect+"; use an Ed25519, EC or post-quantum key")
+	}
+	chosen, err := private.chooseAlg(alg, advertised)
 	if err != nil {
-		return nil, errCause("config", "the DPoP key is not a P-256 key: "+err.Error(), err)
+		return nil, errCause("discovery", "DPoP: "+err.Error(), err)
 	}
-	point := public.Bytes()
-	if len(point) != 65 {
-		return nil, errCode("config", "the DPoP key is not a P-256 key")
+	pemText, err := private.privatePEM()
+	if err != nil {
+		return nil, errCause("config", "the DPoP key cannot be encoded: "+err.Error(), err)
 	}
-	jwk := map[string]string{
-		"kty": "EC",
-		"crv": "P-256",
-		"x":   B64URLEncode(point[1:33]),
-		"y":   B64URLEncode(point[33:]),
+	if strings.TrimSpace(stored) == "" || !strings.Contains(stored, "-----BEGIN") {
+		stored = pemText
 	}
-	// RFC 7638: the required members in lexicographic order, no whitespace.
-	canonical := `{"crv":"P-256","kty":"EC","x":"` + jwk["x"] + `","y":"` + jwk["y"] + `"}`
-	sum := sha256.Sum256([]byte(canonical))
-	return &dpopKey{private: private, jwk: jwk, jkt: B64URLEncode(sum[:]), pem: stored}, nil
+	return &dpopKey{private: private, alg: chosen, jwk: private.publicJWK(), jkt: private.thumbprint(), pem: stored}, nil
 }
 
 // HTU is the htu of a proof: the request URL without its query and fragment.
@@ -93,7 +93,7 @@ func originOf(rawURL string) string {
 
 // proof is a DPoP proof for one request. accessToken adds ath (a resource request).
 func (k *dpopKey) proof(method, rawURL, nonce, accessToken string) (string, error) {
-	header := map[string]any{"typ": "dpop+jwt", "alg": "ES256", "jwk": k.jwk}
+	header := map[string]any{"typ": "dpop+jwt", "alg": k.alg, "jwk": k.jwk}
 	claims := map[string]any{
 		"jti": uuid4(),
 		"htm": strings.ToUpper(method),
@@ -107,7 +107,7 @@ func (k *dpopKey) proof(method, rawURL, nonce, accessToken string) (string, erro
 		sum := sha256.Sum256([]byte(accessToken))
 		claims["ath"] = B64URLEncode(sum[:])
 	}
-	return compactJWS(header, claims, k.private, "ES256")
+	return compactJWS(header, claims, k.private, k.alg)
 }
 
 // nonceFor is the latest DPoP-Nonce the server at rawURL's origin gave.
