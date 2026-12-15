@@ -103,7 +103,7 @@ func TestProtectedPages(t *testing.T) {
 	}
 	for _, path := range []string{"/attribute-protected", "/orders/42"} {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
-		req.AddCookie(&http.Cookie{Name: "oidc_session", Value: "sid"})
+		req.AddCookie(&http.Cookie{Name: "oidc_caep_risc_go_sid", Value: "sid"})
 		rec := httptest.NewRecorder()
 		application.route(rec, req)
 		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "No decision could be asked for.") || !strings.Contains(rec.Body.String(), "<h1>Not allowed</h1>") {
