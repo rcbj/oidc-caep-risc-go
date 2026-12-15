@@ -146,7 +146,7 @@ The client secret (or the `private_key_jwt` key) and the DPoP key belong to the 
 
 The PEP's service account has no password and is a member of `remote-peps`. Its key is `pep.assertionKey`. iya-pep-go signs an assertion with that key and uses the resulting tokens for registration, heartbeat, the catalogue, the policy pull, the PIP, audit, and (in `central`) evaluation.
 
-`scripts/configure_iya_sts.py` uses `ADMIN_API_CLIENT_SECRET` (or `STS_ADMIN_API_CLIENT_SECRET`) for an `admin:read admin:write` token. Defining the realm attribute `attr1` uses a second token, `admin:read admin:security`. A Security Administrator refusal is reported and is not fatal. The demo never sees either secret.
+`scripts/configure_iya_sts.py` uses `ADMIN_API_CLIENT_SECRET` (or `STS_ADMIN_API_CLIENT_SECRET`) for an `admin:read admin:write` token. Against a product-mode iya-sts (`transactions.enforce` on) it sends an `Iya-Transaction-ID`, created with that token, on each operation the `/admin-api` index marks (`roles/add-member`, `users/set-password`); this needs an iya-sts with rcbj/iya-sts#2761, or the realm's `transactions.enforce` set to `warn`. Defining the realm attribute `attr1` uses a second token, `admin:read admin:security`. A Security Administrator refusal is reported and is not fatal. The demo never sees either secret.
 
 `tlsCa` is the iya-sts listener CA chain. When it is a PEM and the `pep` section names no `tlsCa` of its own, the PEP inherits it for its own calls. The configuration file's section is not rewritten with that PEM.
 

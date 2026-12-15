@@ -32,8 +32,8 @@ import (
 var assets embed.FS
 
 const (
-	cookieSession = "oidc_session"
-	cookieTxn     = "oidc_txn"
+	cookieSession = "oidc_caep_risc_go_sid"
+	cookieTxn     = "oidc_caep_risc_go_txn"
 )
 
 type session struct {

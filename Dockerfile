@@ -20,6 +20,8 @@ COPY testdata testdata
 COPY scripts scripts
 COPY demo/main.go demo/main_test.go demo/flow_test.go demo/pep.go demo/pep_off.go demo/oidc.json demo/
 COPY demo/public demo/public
+# The install script's own tests (scripts/test_*.py), with the HTTP layer stubbed.
+RUN python3 -B -m unittest discover -s scripts -p 'test_*.py'
 # -race: the TestConcurrency tests (concurrency_test.go, demo/concurrency_test.go)
 # rely on the race detector, with and without the tag.
 RUN go test -race ./... && go test -race -tags iyapep ./...
