@@ -15,6 +15,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -294,6 +295,83 @@ func TestDPoPNonceRetries(t *testing.T) {
 	}
 	if answerStatus != 200 {
 		t.Fatalf("status %d after the nonce changed once", answerStatus)
+	}
+}
+
+// mlDSA87TokenLength is the length of a real access token iya-sts signs with
+// ML-DSA-87. The stub's token is filler of that length.
+const mlDSA87TokenLength = 7000
+
+// largeSignIn is a relying party with an ML-DSA-87 DPoP key, signed in with an
+// access token of that length: about 18 KB of headers (rcbj/iya-sts#3238).
+func largeSignIn(t *testing.T) (*providerStub, *RelyingParty, *Login) {
+	t.Helper()
+	stub := startProvider(t)
+	stub.dpopAlgs = []string{"ML-DSA-87"}
+	stub.accessTokenLength = mlDSA87TokenLength
+	pemText, err := testSigningKey(t, "ML-DSA-87").privatePEM()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rp := mustCreate(t, stub.config(map[string]any{"dpop": "always", "dpopKey": pemText, "dpopAlg": "ML-DSA-87"}))
+	login := signIn(t, rp).login
+	if len(login.AccessToken) != mlDSA87TokenLength {
+		t.Fatalf("the access token is %d characters", len(login.AccessToken))
+	}
+	return stub, rp, login
+}
+
+func (s *providerStub) userinfoRequests() []http.Header {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]http.Header(nil), s.userinfoHeaders...)
+}
+
+func TestMLDSA87RequestOver16KBIsSentWhole(t *testing.T) {
+	stub, rp, login := largeSignIn(t)
+	info, err := rp.UserInfo(login.AccessToken, login.Subject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info["sub"] != "user-1" {
+		t.Fatalf("userinfo %#v", info)
+	}
+	requests := stub.userinfoRequests()
+	if len(requests) != 1 {
+		t.Fatalf("%d UserInfo requests", len(requests))
+	}
+	authorization, proof := requests[0].Get("Authorization"), requests[0].Get("DPoP")
+	if authorization != "DPoP "+login.AccessToken {
+		t.Fatalf("the Authorization header arrived as %d characters", len(authorization))
+	}
+	// The stub answers 200 only after it verified the proof's signature, which
+	// covers all of it. An ML-DSA-87 signature is 4627 octets.
+	parts := strings.Split(proof, ".")
+	if decodeSegment(t, parts[0])["alg"] != "ML-DSA-87" {
+		t.Fatalf("proof header %v", decodeSegment(t, parts[0]))
+	}
+	if sig, err := base64.RawURLEncoding.DecodeString(parts[2]); err != nil || len(sig) != 4627 {
+		t.Fatalf("the signature is %d octets: %v", len(sig), err)
+	}
+	size := len(authorization) + len(proof)
+	t.Logf("Authorization and DPoP headers: %d characters", size)
+	if size <= 16384 {
+		t.Fatalf("the two headers are only %d characters", size)
+	}
+}
+
+func Test431ToALargeRequestNamesTheStatus(t *testing.T) {
+	stub, rp, login := largeSignIn(t)
+	stub.mu.Lock()
+	stub.userinfoStatus = 431
+	stub.mu.Unlock()
+	info, err := rp.UserInfo(login.AccessToken, login.Subject)
+	if got := wantErr(t, err, "userinfo answered 431"); got.Code != "protocol" || info != nil {
+		t.Fatalf("code %s, claims %#v", got.Code, info)
+	}
+	// Asked once: the refusal is not retried.
+	if n := len(stub.userinfoRequests()); n != 1 {
+		t.Fatalf("%d UserInfo requests", n)
 	}
 }
 

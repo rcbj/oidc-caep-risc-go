@@ -173,6 +173,14 @@ type providerStub struct {
 	forceType    string
 	refreshFails bool
 	proofs       []seenProof
+	// accessTokenLength pads access tokens with filler to this many characters,
+	// the size of a real post-quantum JWT.
+	accessTokenLength int
+	// userinfoStatus: UserInfo reads the request and answers this status, as a
+	// server that refuses it does.
+	userinfoStatus int
+	// userinfoHeaders are the headers of every UserInfo request, as they arrived.
+	userinfoHeaders []http.Header
 	nonceAsks    int
 	authParams   url.Values
 	bound        map[string]string // access token -> jkt
@@ -267,7 +275,8 @@ func (s *providerStub) checkProof(r *http.Request, accessToken, nonce string) (s
 	s.proofs = append(s.proofs, seenProof{path: r.URL.Path, header: header, claims: claims})
 	s.mu.Unlock()
 	jwk, _ := asMap(header["jwk"])
-	if header["typ"] != "dpop+jwt" || header["alg"] != "ES256" || jwk == nil || jwk["d"] != nil {
+	alg := sprint(header["alg"])
+	if header["typ"] != "dpop+jwt" || (alg != "ES256" && alg != "ML-DSA-87") || jwk == nil || jwk["d"] != nil || jwk["priv"] != nil {
 		return "", "header fields"
 	}
 	key, err := PublicKeyFromJWK(jwk)
@@ -275,7 +284,7 @@ func (s *providerStub) checkProof(r *http.Request, accessToken, nonce string) (s
 		return "", "jwk"
 	}
 	sig, err := B64URLDecode(parts[2], "sig")
-	if err != nil || !VerifySignature(key, "ES256", []byte(parts[0]+"."+parts[1]), sig) {
+	if err != nil || !VerifySignature(key, alg, []byte(parts[0]+"."+parts[1]), sig) {
 		return "", "signature"
 	}
 	if claims["htm"] != r.Method || claims["htu"] != s.url+r.URL.Path || sprint(claims["jti"]) == "" {
@@ -295,6 +304,12 @@ func (s *providerStub) checkProof(r *http.Request, accessToken, nonce string) (s
 	}
 	if nonce != "" && claims["nonce"] != nonce {
 		return "", "use_dpop_nonce"
+	}
+	if alg == "ML-DSA-87" {
+		// RFC 9964: an AKP key's thumbprint is over alg, kty and pub.
+		canonical := `{"alg":"` + alg + `","kty":"AKP","pub":"` + sprint(jwk["pub"]) + `"}`
+		sum := sha256.Sum256([]byte(canonical))
+		return base64.RawURLEncoding.EncodeToString(sum[:]), ""
 	}
 	canonical := `{"crv":"` + sprint(jwk["crv"]) + `","kty":"EC","x":"` + sprint(jwk["x"]) + `","y":"` + sprint(jwk["y"]) + `"}`
 	sum := sha256.Sum256([]byte(canonical))
@@ -333,6 +348,9 @@ func (s *providerStub) tokenFor(row map[string]string, jkt string) map[string]an
 	buf := make([]byte, 16)
 	_, _ = rand.Read(buf)
 	accessToken := base64.RawURLEncoding.EncodeToString(buf)
+	if missing := s.accessTokenLength - len(accessToken); missing > 0 {
+		accessToken += strings.Repeat("x", missing)
+	}
 	_, _ = rand.Read(buf)
 	refreshToken := base64.RawURLEncoding.EncodeToString(buf)
 	now := time.Now().Unix()
@@ -443,7 +461,13 @@ func (s *providerStub) serve(w http.ResponseWriter, r *http.Request) {
 		claims := s.access[token]
 		jkt := s.bound[token]
 		nonce := s.rsNonce
+		s.userinfoHeaders = append(s.userinfoHeaders, r.Header.Clone())
+		refuse := s.userinfoStatus
 		s.mu.Unlock()
+		if refuse != 0 {
+			writeJSON(w, refuse, map[string]any{"error": "refused"})
+			return
+		}
 		if jkt != "" {
 			if scheme != "DPoP" {
 				writeJSON(w, 401, map[string]any{"error": "invalid_token", "error_description": "a DPoP-bound token sent as " + scheme})
