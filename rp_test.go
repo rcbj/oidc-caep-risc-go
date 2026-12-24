@@ -181,9 +181,9 @@ type providerStub struct {
 	userinfoStatus int
 	// userinfoHeaders are the headers of every UserInfo request, as they arrived.
 	userinfoHeaders []http.Header
-	nonceAsks    int
-	authParams   url.Values
-	bound        map[string]string // access token -> jkt
+	nonceAsks       int
+	authParams      url.Values
+	bound           map[string]string // access token -> jkt
 }
 
 type seenProof struct {
