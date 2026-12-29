@@ -146,6 +146,15 @@ func newDecryptionKey(jwk map[string]any) (*decryptionKey, error) {
 	if key.alg != "" && !isJWEAlg(key.alg) {
 		return nil, fmt.Errorf("the encryption key %s names alg %s, which this client does not decrypt", key.kid, key.alg)
 	}
+	// Every base64url member present is decoded strictly, the ones this
+	// client does not use to decrypt included.
+	for _, name := range []string{"n", "e", "d", "p", "q", "dp", "dq", "qi", "x", "y", "pub", "priv"} {
+		if _, present := jwk[name]; present {
+			if _, err := jwkBytes(jwk, name); err != nil {
+				return nil, fmt.Errorf("the encryption key %s: %w", key.kid, err)
+			}
+		}
+	}
 	switch key.kty {
 	case "RSA":
 		priv, err := rsaPrivateFromJWK(jwk)

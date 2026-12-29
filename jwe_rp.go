@@ -95,7 +95,7 @@ func isSignedCompactJWS(text string) bool {
 	if len(parts) != 3 || parts[0] == "" || parts[2] == "" {
 		return false
 	}
-	raw, err := base64.RawURLEncoding.DecodeString(parts[0])
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(parts[0])
 	if err != nil {
 		return false
 	}
