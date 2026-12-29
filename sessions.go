@@ -3,63 +3,411 @@
 
 package oidc
 
-import "sync"
+import (
+	"strings"
+	"sync"
+	"time"
+)
 
 // SessionRefreshMargin is how much life a cached access token must have left
 // for SessionAccessToken to return it without a refresh.
 const SessionRefreshMargin = 30.0
 
-// SessionStore holds the tokens of completed sign-ins, keyed by a session
-// identifier the application chooses. Get answers nil and no error for a
-// session it does not hold. The default is MemorySessionStore; an application
-// that runs several processes replaces it with a shared store.
+// The session cache's default lifetimes, in seconds: sessionIdleTimeoutSec
+// and sessionAbsoluteLifetimeSec in the configuration, 0 turning one off.
+const (
+	DefaultSessionIdleTimeoutSec      = 24 * 3600.0
+	DefaultSessionAbsoluteLifetimeSec = 30 * 24 * 3600.0
+)
+
+// lastUsedEvery is how stale an entry's LastUsedAt may be before a read
+// writes it back, so reads stay cheap.
+const lastUsedEvery = 60.0
+
+// maxIndexedSessions bounds one subject's, sid's or address's index entry.
+const maxIndexedSessions = 256
+
+const (
+	sessionNamespace = "oidc-session"
+	indexNamespace   = "oidc-index"
+)
+
+// SessionStore holds the tokens of completed sign-ins. Get answers nil and no
+// error for a session it does not hold.
+//
+// The library keys an application SessionStore by an opaque slot (a hash of
+// the session identifier), never by the identifier itself, and writes Login
+// values as they are: such a store holds them in the clear, and the library
+// says so once in the log. To have a shared store hold only encrypted
+// entries, implement CacheStore and call SetCacheStore with a
+// CacheKeyProvider.
 type SessionStore interface {
 	Get(sessionID string) (*Login, error)
 	Set(sessionID string, login *Login) error
 	Delete(sessionID string) error
 }
 
-// MemorySessionStore is the default SessionStore: this process's memory.
+// MemorySessionStore is the default store: this process's memory, every
+// entry encrypted with AES-256-GCM under a random key made when the store
+// is built and held only in memory, under an HMAC of the session identifier.
+// Its own Get, Set and Delete take the identifier the application chose.
 type MemorySessionStore struct {
-	mu       sync.Mutex
-	sessions map[string]*Login
+	cache *sessionCache
+	bytes *MemoryCacheStore
 }
 
 func NewMemorySessionStore() *MemorySessionStore {
-	return &MemorySessionStore{sessions: map[string]*Login{}}
+	keys, err := NewRandomCacheKeyProvider()
+	if err != nil {
+		// crypto/rand does not fail on any platform Go supports.
+		panic("oidc: no random cache key: " + err.Error())
+	}
+	bytes := NewMemoryCacheStore(0)
+	return &MemorySessionStore{bytes: bytes, cache: newByteCache(bytes, keys)}
 }
 
 func (m *MemorySessionStore) Get(sessionID string) (*Login, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	login := m.sessions[sessionID]
-	if login == nil {
-		return nil, nil
-	}
-	copied := *login
-	return &copied, nil
+	login, _, err := m.cache.load(sessionID)
+	return login, err
 }
 
 func (m *MemorySessionStore) Set(sessionID string, login *Login) error {
-	copied := *login
-	m.mu.Lock()
-	m.sessions[sessionID] = &copied
-	m.mu.Unlock()
-	return nil
+	return m.cache.save(sessionID, login)
 }
 
 func (m *MemorySessionStore) Delete(sessionID string) error {
-	m.mu.Lock()
-	delete(m.sessions, sessionID)
-	m.mu.Unlock()
-	return nil
+	return m.cache.remove(sessionID)
 }
 
 // Len is the number of sessions held.
 func (m *MemorySessionStore) Len() int {
+	return m.bytes.countPrefix(sessionNamespace + "/")
+}
+
+func (m *MemorySessionStore) String() string { return "MemorySessionStore{[redacted]}" }
+
+func (m *MemorySessionStore) GoString() string { return m.String() }
+
+func (m *MemoryCacheStore) countPrefix(prefix string) int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return len(m.sessions)
+	n := 0
+	for slot := range m.entries {
+		if strings.HasPrefix(slot, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
+// sessionCache is the one way the relying party reads and writes sessions:
+// over a CacheStore (encrypted when it has keys), or over an application's
+// SessionStore.
+type sessionCache struct {
+	bytes  CacheStore
+	cas    CompareAndSetter
+	codec  cacheCodec
+	legacy SessionStore
+	// plain is why entries are written in the clear, for the one warning.
+	plain string
+	// mu serialises, without CompareAndSet, the read-check-write of an
+	// entry in this process.
+	mu sync.Mutex
+}
+
+func newByteCache(store CacheStore, keys CacheKeyProvider) *sessionCache {
+	cache := &sessionCache{bytes: store, codec: cacheCodec{keys: keys}}
+	cache.cas, _ = store.(CompareAndSetter)
+	if keys == nil {
+		cache.plain = "SetCacheStore was given no CacheKeyProvider: session cache entries are stored unencrypted; pass one (NewStaticCacheKeyProvider, or your KMS) to encrypt them"
+	}
+	return cache
+}
+
+func newLegacyCache(store SessionStore) *sessionCache {
+	return &sessionCache{legacy: store, plain: "the session store is an application SessionStore: its entries are stored unencrypted; use SetCacheStore with a CacheKeyProvider to encrypt them"}
+}
+
+func (c *sessionCache) slot(id string) (string, error) {
+	return c.codec.slot(sessionNamespace, id)
+}
+
+// load reads a session. An entry that does not open is deleted and is no
+// session, never an error.
+func (c *sessionCache) load(id string) (*Login, string, error) {
+	slot, err := c.slot(id)
+	if err != nil {
+		return nil, "", err
+	}
+	return c.loadSlot(slot)
+}
+
+func (c *sessionCache) loadSlot(slot string) (*Login, string, error) {
+	if c.legacy != nil {
+		login, err := c.legacy.Get(slot)
+		if err != nil || login == nil {
+			return nil, "", err
+		}
+		copied := *login
+		return &copied, legacyVersion(&copied), nil
+	}
+	data, version, err := c.bytes.Get(slot)
+	if err != nil || data == nil {
+		return nil, "", err
+	}
+	var login Login
+	if c.codec.open(sessionNamespace, slot, data, &login) != nil {
+		_, _ = c.swapSlot(slot, version, nil)
+		return nil, "", nil
+	}
+	return &login, version, nil
+}
+
+// legacyVersion stands in for a version in a store that has none: the
+// tokens and the last use, which every write the library makes changes.
+func legacyVersion(login *Login) string {
+	return login.AccessToken + "\x00" + login.RefreshToken + "\x00" + sprint(login.LastUsedAt)
+}
+
+func (c *sessionCache) save(id string, login *Login) error {
+	slot, err := c.slot(id)
+	if err != nil {
+		return err
+	}
+	if c.legacy != nil {
+		copied := *login
+		return c.legacy.Set(slot, &copied)
+	}
+	data, err := c.codec.seal(sessionNamespace, slot, login)
+	if err != nil {
+		return err
+	}
+	return c.bytes.Set(slot, data)
+}
+
+func (c *sessionCache) remove(id string) error {
+	slot, err := c.slot(id)
+	if err != nil {
+		return err
+	}
+	return c.removeSlot(slot)
+}
+
+func (c *sessionCache) removeSlot(slot string) error {
+	if c.legacy != nil {
+		return c.legacy.Delete(slot)
+	}
+	return c.bytes.Delete(slot)
+}
+
+// swap writes next (nil: delete) only over the version read. Without
+// CompareAndSet it reads, checks and writes under this process's lock,
+// which another process can interleave with (docs/token-cache.md).
+func (c *sessionCache) swap(id, version string, next *Login) (bool, error) {
+	slot, err := c.slot(id)
+	if err != nil {
+		return false, err
+	}
+	return c.swapSlot(slot, version, next)
+}
+
+func (c *sessionCache) swapSlot(slot, version string, next *Login) (bool, error) {
+	if c.legacy == nil && c.cas != nil {
+		var data []byte
+		if next != nil {
+			sealed, err := c.codec.seal(sessionNamespace, slot, next)
+			if err != nil {
+				return false, err
+			}
+			data = sealed
+		}
+		return c.cas.CompareAndSet(slot, version, data)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var current string
+	if c.legacy != nil {
+		held, err := c.legacy.Get(slot)
+		if err != nil {
+			return false, err
+		}
+		if held != nil {
+			current = legacyVersion(held)
+		}
+	} else {
+		data, v, err := c.bytes.Get(slot)
+		if err != nil {
+			return false, err
+		}
+		if data != nil {
+			current = v
+		}
+	}
+	if current != version {
+		return false, nil
+	}
+	if next == nil {
+		return true, c.removeSlot(slot)
+	}
+	if c.legacy != nil {
+		copied := *next
+		return true, c.legacy.Set(slot, &copied)
+	}
+	data, err := c.codec.seal(sessionNamespace, slot, next)
+	if err != nil {
+		return false, err
+	}
+	return true, c.bytes.Set(slot, data)
+}
+
+// The secondary indexes: subject, provider session (sid) and address, each
+// to the slots of its sessions, kept in the store so a Shared Signals event
+// received by one process clears the sessions every process made. An
+// application SessionStore has none; the receiver's own SessionIndex then
+// finds this process's sessions only.
+
+func indexInputs(login *Login) []string {
+	var out []string
+	if login.Subject != "" {
+		out = append(out, "sub\x00"+login.Subject)
+	}
+	if login.SID != "" {
+		out = append(out, "sid\x00"+login.SID)
+	}
+	if login.Email != "" {
+		out = append(out, "email\x00"+strings.ToLower(login.Email))
+	}
+	return out
+}
+
+type indexEntry struct {
+	Slots []string `json:"slots"`
+}
+
+func (c *sessionCache) indexed() bool { return c.legacy == nil }
+
+// indexAdd records sessionSlot under each of the login's identifiers,
+// dropping slots whose session has gone.
+func (c *sessionCache) indexAdd(login *Login, sessionSlot string) error {
+	if !c.indexed() {
+		return nil
+	}
+	for _, input := range indexInputs(login) {
+		if err := c.indexUpdate(input, func(slots []string) []string {
+			kept := []string{}
+			for _, slot := range slots {
+				if slot == sessionSlot {
+					continue
+				}
+				if data, _, err := c.bytes.Get(slot); err == nil && data != nil {
+					kept = append(kept, slot)
+				}
+			}
+			kept = append(kept, sessionSlot)
+			if len(kept) > maxIndexedSessions {
+				kept = kept[len(kept)-maxIndexedSessions:]
+			}
+			return kept
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *sessionCache) indexSlots(input string) ([]string, string, string, error) {
+	slot, err := c.codec.slot(indexNamespace, input)
+	if err != nil {
+		return nil, "", "", err
+	}
+	data, version, err := c.bytes.Get(slot)
+	if err != nil {
+		return nil, "", "", err
+	}
+	if data == nil {
+		return nil, slot, "", nil
+	}
+	var entry indexEntry
+	if c.codec.open(indexNamespace, slot, data, &entry) != nil {
+		entry.Slots = nil
+	}
+	return entry.Slots, slot, version, nil
+}
+
+func (c *sessionCache) indexUpdate(input string, change func([]string) []string) error {
+	for attempt := 0; attempt < 32; attempt++ {
+		slots, slot, version, err := c.indexSlots(input)
+		if err != nil {
+			return err
+		}
+		next := change(slots)
+		var data []byte
+		if len(next) > 0 {
+			data, err = c.codec.seal(indexNamespace, slot, indexEntry{Slots: next})
+			if err != nil {
+				return err
+			}
+		}
+		if c.cas != nil {
+			if version == "" && data == nil {
+				return nil
+			}
+			wrote, err := c.cas.CompareAndSet(slot, version, data)
+			if err != nil {
+				return err
+			}
+			if wrote {
+				return nil
+			}
+			continue
+		}
+		c.mu.Lock()
+		if data == nil {
+			err = c.bytes.Delete(slot)
+		} else {
+			err = c.bytes.Set(slot, data)
+		}
+		c.mu.Unlock()
+		return err
+	}
+	return errCode("session", "the session index changed too often to update")
+}
+
+// indexRemove deletes every session filed under input, and takes them out
+// of the index entry.
+func (c *sessionCache) indexRemove(input string) (int, error) {
+	if !c.indexed() {
+		return 0, nil
+	}
+	slots, _, _, err := c.indexSlots(input)
+	if err != nil {
+		return 0, err
+	}
+	removed := 0
+	for _, slot := range slots {
+		if data, _, err := c.bytes.Get(slot); err == nil && data != nil {
+			removed++
+		}
+		if err := c.bytes.Delete(slot); err != nil {
+			return removed, err
+		}
+	}
+	if len(slots) == 0 {
+		return 0, nil
+	}
+	gone := map[string]bool{}
+	for _, slot := range slots {
+		gone[slot] = true
+	}
+	return removed, c.indexUpdate(input, func(current []string) []string {
+		kept := []string{}
+		for _, slot := range current {
+			if !gone[slot] {
+				kept = append(kept, slot)
+			}
+		}
+		return kept
+	})
 }
 
 type sessionLock struct {
@@ -67,21 +415,117 @@ type sessionLock struct {
 	refs int
 }
 
-// SetSessionStore replaces the session store. Call it before the first sign-in.
+// SetSessionStore replaces the session store. Call it before the first
+// sign-in. A *MemorySessionStore (and nil, which makes one) is encrypted;
+// any other SessionStore holds Login values in the clear, and the library
+// logs that once.
 func (rp *RelyingParty) SetSessionStore(store SessionStore) {
 	if store == nil {
 		store = NewMemorySessionStore()
 	}
+	var cache *sessionCache
+	if memory, ok := store.(*MemorySessionStore); ok {
+		cache = memory.cache
+	} else {
+		cache = newLegacyCache(store)
+	}
 	rp.mu.Lock()
 	rp.store = store
+	rp.cache = cache
+	rp.mu.Unlock()
+	rp.warnPlain(cache)
+}
+
+// SetCacheStore puts the session cache in an application's byte store,
+// shared with the application's other processes. keys encrypts every
+// entry; give every process the same keys. Without keys (nil) the entries
+// are stored unencrypted and the library logs that once. Call it before the
+// first sign-in. Moving to it from SetSessionStore, or changing the index
+// key, changes every slot key: existing sessions sign in once again.
+func (rp *RelyingParty) SetCacheStore(store CacheStore, keys CacheKeyProvider) {
+	if store == nil {
+		rp.SetSessionStore(nil)
+		return
+	}
+	cache := newByteCache(store, keys)
+	rp.mu.Lock()
+	rp.store = cacheSessionStore{cache: cache}
+	rp.cache = cache
+	rp.mu.Unlock()
+	rp.warnPlain(cache)
+}
+
+// SetLogger replaces where the relying party's warnings go (the default
+// writes a line). Nothing it is given contains a token, secret or key.
+func (rp *RelyingParty) SetLogger(log Logger) {
+	if log == nil {
+		log = stdLogger{}
+	}
+	rp.mu.Lock()
+	rp.log = log
 	rp.mu.Unlock()
 }
 
-// SessionStore is the store CompleteSession writes to.
+func (rp *RelyingParty) logger() Logger {
+	rp.mu.Lock()
+	defer rp.mu.Unlock()
+	if rp.log == nil {
+		return stdLogger{}
+	}
+	return rp.log
+}
+
+func (rp *RelyingParty) warnPlain(cache *sessionCache) {
+	if cache.plain == "" {
+		return
+	}
+	rp.mu.Lock()
+	already := rp.warnedPlain
+	rp.warnedPlain = true
+	rp.mu.Unlock()
+	if !already {
+		rp.logger().Warn("oidc: " + cache.plain)
+	}
+}
+
+// cacheSessionStore is SessionStore() over SetCacheStore's store.
+type cacheSessionStore struct{ cache *sessionCache }
+
+func (s cacheSessionStore) Get(id string) (*Login, error) {
+	login, _, err := s.cache.load(id)
+	return login, err
+}
+
+func (s cacheSessionStore) Set(id string, login *Login) error { return s.cache.save(id, login) }
+
+func (s cacheSessionStore) Delete(id string) error { return s.cache.remove(id) }
+
+// SessionStore is the store CompleteSession writes to. For the built-in
+// stores its Get, Set and Delete take the application's session identifier;
+// an application SessionStore is returned as given, keyed by slot.
 func (rp *RelyingParty) SessionStore() SessionStore {
 	rp.mu.Lock()
 	defer rp.mu.Unlock()
 	return rp.store
+}
+
+func (rp *RelyingParty) sessionCache() *sessionCache {
+	rp.mu.Lock()
+	defer rp.mu.Unlock()
+	return rp.cache
+}
+
+// lifetimes are the idle timeout and absolute lifetime in seconds, 0 off.
+func (rp *RelyingParty) lifetimes() (float64, float64) {
+	idle := DefaultSessionIdleTimeoutSec
+	absolute := DefaultSessionAbsoluteLifetimeSec
+	if v, ok := asFloat(rp.config["sessionIdleTimeoutSec"]); ok {
+		idle = v
+	}
+	if v, ok := asFloat(rp.config["sessionAbsoluteLifetimeSec"]); ok {
+		absolute = v
+	}
+	return idle, absolute
 }
 
 // CompleteSession is Complete, and keeps the sign-in's tokens in the session
@@ -100,66 +544,159 @@ func (rp *RelyingParty) CompleteSession(query map[string]string, txn *Transactio
 		sessionID = handle
 	}
 	login.Session = sessionID
-	if err := rp.SessionStore().Set(sessionID, login); err != nil {
+	now := nowSec()
+	login.CreatedAt, login.LastUsedAt = now, now
+	cache := rp.sessionCache()
+	if err := cache.save(sessionID, login); err != nil {
 		return nil, errCause("session", "the session store refused the sign-in: "+err.Error(), err)
 	}
+	if slot, err := cache.slot(sessionID); err == nil {
+		if err := cache.indexAdd(login, slot); err != nil {
+			rp.logger().Warn("oidc: the session was kept, and its revocation index was not updated: " + err.Error())
+		}
+	}
 	return login, nil
+}
+
+// readSession is the read every caller goes through: an entry past its
+// absolute lifetime, or idle for longer than the idle timeout, is deleted
+// and is no session; LastUsedAt is written back at most once a minute, over
+// the version read.
+func (rp *RelyingParty) readSession(cache *sessionCache, sessionID string) (*Login, string, error) {
+	login, version, err := cache.load(sessionID)
+	if err != nil || login == nil {
+		return nil, "", err
+	}
+	now := nowSec()
+	idle, absolute := rp.lifetimes()
+	if login.CreatedAt == 0 {
+		// Written before lifetimes were recorded: they start now.
+		login.CreatedAt = now
+		login.LastUsedAt = 0
+	}
+	if (absolute > 0 && now-login.CreatedAt > absolute) || (idle > 0 && login.LastUsedAt > 0 && now-login.LastUsedAt > idle) {
+		_, _ = cache.swap(sessionID, version, nil)
+		return nil, "", nil
+	}
+	if now-login.LastUsedAt >= lastUsedEvery {
+		login.LastUsedAt = now
+		// Whether this write or another process's won, read what is there.
+		_, _ = cache.swap(sessionID, version, login)
+		return cache.load(sessionID)
+	}
+	return login, version, nil
 }
 
 // SessionAccessToken returns a valid access token for a session: the cached
 // one while it has more than 30 seconds left, otherwise one obtained with the
 // refresh token (with a DPoP proof when DPoP is in use), and the cache is
 // updated. A failed refresh removes the session and is refused.
+//
+// One refresh per session runs at a time in this process; callers that
+// arrive meanwhile wait and get its result. The refreshed tokens are written
+// only over the entry the refresh started from, so a session signed out or
+// revoked meanwhile, by any process, stays gone. When the provider answers
+// invalid_grant because another process already rotated the refresh token,
+// the tokens that process wrote are used.
 func (rp *RelyingParty) SessionAccessToken(sessionID string) (Access, error) {
 	if sessionID == "" {
 		return Access{}, errCode("session", "there is no session identifier")
 	}
 	unlock := rp.lockSession(sessionID)
 	defer unlock()
-	store := rp.SessionStore()
-	login, err := store.Get(sessionID)
+	cache := rp.sessionCache()
+	login, version, err := rp.readSession(cache, sessionID)
 	if err != nil {
 		return Access{}, errCause("session", "the session store could not be read: "+err.Error(), err)
 	}
 	if login == nil {
 		return Access{}, errCode("session", "there is no such session")
 	}
-	if !login.HasExpires || login.ExpiresAt-nowSec() > SessionRefreshMargin {
-		return accessOfLogin(login), nil
-	}
-	if login.RefreshToken == "" {
-		_ = store.Delete(sessionID)
-		return Access{}, errCode("session", "the session's access token has expired, and there is no refresh token")
-	}
-	refreshed, err := rp.Refresh(login.RefreshToken, "", login)
-	if err != nil {
-		_ = store.Delete(sessionID)
-		refusal := errCause("session", "the session's refresh was refused: "+err.Error(), err)
-		if oe, ok := err.(*OidcError); ok {
-			refusal.OAuthError = oe.OAuthError
+	for attempt := 0; ; attempt++ {
+		if !login.HasExpires || login.ExpiresAt-nowSec() > SessionRefreshMargin {
+			return accessOfLogin(login), nil
 		}
-		return Access{}, refusal
+		if login.RefreshToken == "" {
+			_, _ = cache.swap(sessionID, version, nil)
+			return Access{}, errCode("session", "the session's access token has expired, and there is no refresh token")
+		}
+		spent := login.RefreshToken
+		refreshed, err := rp.Refresh(spent, "", login)
+		if err != nil {
+			if oe, ok := err.(*OidcError); ok && oe.OAuthError == "invalid_grant" && attempt == 0 {
+				if current, currentVersion := rotatedElsewhere(cache, sessionID, spent); current != nil {
+					// Another process rotated it first: use what it wrote.
+					login, version = current, currentVersion
+					continue
+				}
+			}
+			_, _ = cache.swap(sessionID, version, nil)
+			refusal := errCause("session", "the session's refresh was refused: "+err.Error(), err)
+			if oe, ok := err.(*OidcError); ok {
+				refusal.OAuthError = oe.OAuthError
+			}
+			return Access{}, refusal
+		}
+		refreshed.Session = sessionID
+		refreshed.CreatedAt = login.CreatedAt
+		refreshed.LastUsedAt = nowSec()
+		return rp.writeRefreshed(cache, sessionID, version, spent, refreshed)
 	}
-	refreshed.Session = sessionID
-	// The refresh grant took time. RemoveSession takes this session's lock,
-	// so in this process the session cannot have been removed meanwhile, but
-	// a store shared with other processes can lose it to their sign-out or
-	// revocation. A session that is gone stays gone: the fresh tokens are
-	// dropped rather than written back.
-	if current, err := store.Get(sessionID); err != nil {
-		return Access{}, errCause("session", "the session store could not be read: "+err.Error(), err)
-	} else if current == nil {
-		return Access{}, errCode("session", "the session was removed while its tokens were refreshed")
-	}
-	if err := store.Set(sessionID, refreshed); err != nil {
-		return Access{}, errCause("session", "the session store refused the refreshed tokens: "+err.Error(), err)
-	}
-	return accessOfLogin(refreshed), nil
 }
 
-// Session is the sign-in a session holds, or nil.
+// rotatedElsewhere re-reads the store after invalid_grant, for the entry
+// another process wrote with a new refresh token. That process may have its
+// answer from the provider and not yet have written it, so the read is
+// repeated over a fraction of a second (a retry delay inside one operation,
+// not a timer) before the token still stored is taken to be refused.
+func rotatedElsewhere(cache *sessionCache, sessionID, spent string) (*Login, string) {
+	for _, pause := range rotationRereads {
+		time.Sleep(pause)
+		current, version, err := cache.load(sessionID)
+		if err != nil || current == nil {
+			return nil, ""
+		}
+		if current.RefreshToken != spent {
+			return current, version
+		}
+	}
+	return nil, ""
+}
+
+var rotationRereads = []time.Duration{0, 25 * time.Millisecond, 75 * time.Millisecond, 150 * time.Millisecond}
+
+// writeRefreshed writes refreshed over the version read. If the entry moved
+// meanwhile: gone stays gone; a last-use write by another process is
+// written over; a rotation by another process is kept, and the caller still
+// gets this refresh's valid access token.
+func (rp *RelyingParty) writeRefreshed(cache *sessionCache, sessionID, version, spent string, refreshed *Login) (Access, error) {
+	for attempt := 0; attempt < 8; attempt++ {
+		wrote, err := cache.swap(sessionID, version, refreshed)
+		if err != nil {
+			return Access{}, errCause("session", "the session store refused the refreshed tokens: "+err.Error(), err)
+		}
+		if wrote {
+			return accessOfLogin(refreshed), nil
+		}
+		current, currentVersion, err := cache.load(sessionID)
+		if err != nil {
+			return Access{}, errCause("session", "the session store could not be read: "+err.Error(), err)
+		}
+		if current == nil {
+			return Access{}, errCode("session", "the session was removed while its tokens were refreshed")
+		}
+		if current.RefreshToken != spent {
+			return accessOfLogin(refreshed), nil
+		}
+		version = currentVersion
+	}
+	return Access{}, errCode("session", "the session changed too often to write its refreshed tokens")
+}
+
+// Session is the sign-in a session holds, or nil. It is a read: an expired
+// entry is removed.
 func (rp *RelyingParty) Session(sessionID string) (*Login, error) {
-	login, err := rp.SessionStore().Get(sessionID)
+	login, _, err := rp.readSession(rp.sessionCache(), sessionID)
 	if err != nil {
 		return nil, errCause("session", "the session store could not be read: "+err.Error(), err)
 	}
@@ -175,10 +712,37 @@ func (rp *RelyingParty) RemoveSession(sessionID string) error {
 	}
 	unlock := rp.lockSession(sessionID)
 	defer unlock()
-	if err := rp.SessionStore().Delete(sessionID); err != nil {
+	if err := rp.sessionCache().remove(sessionID); err != nil {
 		return errCause("session", "the session store could not remove the session: "+err.Error(), err)
 	}
 	return nil
+}
+
+// RevokeCachedSessions removes, from the session store, the sessions a
+// Shared Signals subject names: those of the provider session sid when it
+// is given (falling back, unless onlySession, to the subject's when none is
+// filed under it), else every session of the subject sub, else of the
+// address email. It answers how many it removed. The receiver calls it once
+// it is given this relying party; an application may too. With an
+// application SessionStore, which keeps no index, it removes nothing.
+func (rp *RelyingParty) RevokeCachedSessions(sid, sub, email string, onlySession bool) (int, error) {
+	cache := rp.sessionCache()
+	if !cache.indexed() {
+		return 0, nil
+	}
+	if sid != "" {
+		removed, err := cache.indexRemove("sid\x00" + sid)
+		if err != nil || removed > 0 || onlySession {
+			return removed, err
+		}
+	}
+	if sub != "" {
+		return cache.indexRemove("sub\x00" + sub)
+	}
+	if email != "" {
+		return cache.indexRemove("email\x00" + strings.ToLower(email))
+	}
+	return 0, nil
 }
 
 // lockSession serialises refreshes and removal of one session in this

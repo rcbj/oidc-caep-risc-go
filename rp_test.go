@@ -172,7 +172,11 @@ type providerStub struct {
 	expiresIn    int
 	forceType    string
 	refreshFails bool
-	proofs       []seenProof
+	// rotateRefresh spends a refresh token: a second use is invalid_grant.
+	rotateRefresh bool
+	// refreshGrants counts refresh grants answered.
+	refreshGrants int
+	proofs        []seenProof
 	// accessTokenLength pads access tokens with filler to this many characters,
 	// the size of a real post-quantum JWT.
 	accessTokenLength int
@@ -586,6 +590,12 @@ func (s *providerStub) serve(w http.ResponseWriter, r *http.Request) {
 			s.mu.Lock()
 			row := s.refresh[params.Get("refresh_token")]
 			fails := s.refreshFails
+			if row != nil && !fails {
+				s.refreshGrants++
+				if s.rotateRefresh {
+					delete(s.refresh, params.Get("refresh_token"))
+				}
+			}
 			s.mu.Unlock()
 			if row == nil || fails {
 				writeJSON(w, 400, map[string]any{"error": "invalid_grant"})

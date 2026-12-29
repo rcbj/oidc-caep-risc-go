@@ -47,6 +47,11 @@ type Login struct {
 	Scope             string
 	// Session is the session-cache handle (CompleteSession), or "".
 	Session string
+	// CreatedAt and LastUsedAt are the session cache's record of when the
+	// sign-in was kept and last read (seconds since 1970), for the idle
+	// timeout and absolute lifetime; 0 outside the cache.
+	CreatedAt  float64
+	LastUsedAt float64
 }
 
 // AuthorizeOptions are the optional Authentication Request parameters.
@@ -116,6 +121,9 @@ type RelyingParty struct {
 	ccSet        bool
 	nonces       map[string]string
 	store        SessionStore
+	cache        *sessionCache
+	log          Logger
+	warnedPlain  bool
 	sessionLocks map[string]*sessionLock
 	embedded     embeddedPEP
 }
@@ -240,6 +248,7 @@ func Create(config map[string]any) (*RelyingParty, error) {
 			return nil, err
 		}
 	}
+	memory := NewMemorySessionStore()
 	return &RelyingParty{
 		config:       config,
 		metadata:     metadata,
@@ -250,7 +259,8 @@ func Create(config map[string]any) (*RelyingParty, error) {
 		embedded:     embedded,
 		usedCodes:    map[string]float64{},
 		nonces:       map[string]string{},
-		store:        NewMemorySessionStore(),
+		store:        memory,
+		cache:        memory.cache,
 		sessionLocks: map[string]*sessionLock{},
 	}, nil
 }

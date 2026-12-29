@@ -74,6 +74,18 @@ var DefaultEndingEvents = []string{
 	Event["credentialCompromise"], Event["sessionsRevoked"],
 }
 
+// CacheRevocationEvents remove the session cache entries of their subject
+// (ReceiverOptions.Cache): a session-revoked its provider session's (or,
+// with no session named, the subject's), the rest every session of the
+// subject. identifier-changed is cleared when it is delivered; it is not in
+// DefaultEventsRequested, so a stream asks for it only when the application
+// names it.
+var CacheRevocationEvents = []string{
+	Event["sessionRevoked"], Event["credentialChange"], Event["tokenClaimsChange"],
+	Event["sessionsRevoked"], Event["accountDisabled"], Event["accountPurged"],
+	Event["credentialCompromise"], Event["identifierChanged"],
+}
+
 func present(document map[string]any, names ...string) any {
 	if document == nil {
 		return nil

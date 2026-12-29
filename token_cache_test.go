@@ -1,0 +1,632 @@
+// SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
+// SPDX-License-Identifier: MIT
+
+package oidc
+
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+)
+
+type captureLog struct {
+	mu    sync.Mutex
+	warns []string
+}
+
+func (c *captureLog) Info(string)  {}
+func (c *captureLog) Error(string) {}
+func (c *captureLog) Warn(m string) {
+	c.mu.Lock()
+	c.warns = append(c.warns, m)
+	c.mu.Unlock()
+}
+
+func (c *captureLog) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.warns)
+}
+
+func randomKey(t *testing.T) []byte {
+	t.Helper()
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+func staticKeys(t *testing.T, keys map[string][]byte, current string, index []byte) *StaticCacheKeyProvider {
+	t.Helper()
+	provider, err := NewStaticCacheKeyProvider(keys, current, index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return provider
+}
+
+func signInAs(t *testing.T, rp *RelyingParty, user, sessionID string) *Login {
+	t.Helper()
+	request, err := rp.AuthorizeOptions(AuthorizeOptions{LoginHint: user})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, location := manual(t, request.URL)
+	login, err := rp.CompleteSession(queryOf(location), request, sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return login
+}
+
+// The default: no option set, the memory store holds only envelopes under
+// hashed slots, no warning is logged, and sign-in, read and sign-out work.
+func TestTokenCacheDefaultIsEncryptedAndNeedsNothing(t *testing.T) {
+	stub := startProvider(t)
+	rp := mustCreate(t, stub.config(nil))
+	log := &captureLog{}
+	rp.SetLogger(log)
+	login := completeSession(t, rp, "browser-cookie-1")
+	memory, ok := rp.SessionStore().(*MemorySessionStore)
+	if !ok {
+		t.Fatalf("the default store is %T", rp.SessionStore())
+	}
+	memory.bytes.mu.Lock()
+	for slot, entry := range memory.bytes.entries {
+		if strings.Contains(slot, "browser-cookie-1") {
+			t.Fatalf("a slot names the session: %s", slot)
+		}
+		for _, secret := range []string{login.AccessToken, login.RefreshToken, login.IDToken, login.Subject} {
+			if bytes.Contains(entry.value, []byte(secret)) {
+				t.Fatalf("slot %s holds plaintext", slot)
+			}
+		}
+		var env cacheEnvelope
+		if json.Unmarshal(entry.value, &env) != nil || env.V != 1 || env.Kid == "" || env.Nonce == "" || env.CT == "" {
+			t.Fatalf("slot %s is not an envelope", slot)
+		}
+	}
+	memory.bytes.mu.Unlock()
+	held, err := rp.Session("browser-cookie-1")
+	if err != nil || held == nil || held.AccessToken != login.AccessToken || held.CreatedAt == 0 {
+		t.Fatalf("read back %v %v", held, err)
+	}
+	if _, err := rp.SessionAccessToken("browser-cookie-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := rp.RemoveSession("browser-cookie-1"); err != nil {
+		t.Fatal(err)
+	}
+	if memory.Len() != 0 || log.count() != 0 {
+		t.Fatalf("%d sessions left, %d warnings", memory.Len(), log.count())
+	}
+}
+
+// Two writes of one entry use two nonces; an envelope moved to another slot,
+// altered, or under an unknown key reads as no session and is deleted.
+func TestTokenCacheEnvelopeIsBoundToItsSlot(t *testing.T) {
+	store := NewMemoryCacheStore(0)
+	keys := staticKeys(t, map[string][]byte{"k1": randomKey(t)}, "k1", randomKey(t))
+	cache := newByteCache(store, keys)
+	login := &Login{Subject: "s", AccessToken: "at-secret", CreatedAt: nowSec(), LastUsedAt: nowSec()}
+	if err := cache.save("a", login); err != nil {
+		t.Fatal(err)
+	}
+	slotA, _ := cache.slot("a")
+	first, _, _ := store.Get(slotA)
+	_ = cache.save("a", login)
+	second, _, _ := store.Get(slotA)
+	var e1, e2 cacheEnvelope
+	_ = json.Unmarshal(first, &e1)
+	_ = json.Unmarshal(second, &e2)
+	if e1.Nonce == e2.Nonce {
+		t.Fatal("a nonce was reused")
+	}
+	slotB, _ := cache.slot("b")
+	_ = store.Set(slotB, second)
+	if got, _, _ := cache.load("b"); got != nil {
+		t.Fatal("an envelope opened in another slot")
+	}
+	if data, _, _ := store.Get(slotB); data != nil {
+		t.Fatal("the entry that did not open was kept")
+	}
+	altered := append([]byte(nil), second...)
+	altered[len(altered)-3] ^= 1
+	_ = store.Set(slotA, altered)
+	if got, _, _ := cache.load("a"); got != nil {
+		t.Fatal("an altered envelope opened")
+	}
+	// A plaintext entry from before a key was configured is no session.
+	plain := newByteCache(store, nil)
+	_ = plain.save("c", login)
+	slotC, _ := plain.slot("c")
+	data, _, _ := store.Get(slotC)
+	encryptedSlotC, _ := cache.slot("c")
+	_ = store.Set(encryptedSlotC, data)
+	if got, _, _ := cache.load("c"); got != nil {
+		t.Fatal("a plaintext entry was accepted under a key")
+	}
+}
+
+// Rotation: written under k1, still read after k2 becomes current; a
+// provider that no longer has k1 reads it as no session.
+func TestTokenCacheKeyRotation(t *testing.T) {
+	store := NewMemoryCacheStore(0)
+	k1, k2, index := randomKey(t), randomKey(t), randomKey(t)
+	old := newByteCache(store, staticKeys(t, map[string][]byte{"k1": k1}, "k1", index))
+	_ = old.save("s", &Login{Subject: "x", AccessToken: "a1"})
+	rotated := newByteCache(store, staticKeys(t, map[string][]byte{"k1": k1, "k2": k2}, "k2", index))
+	if got, _, _ := rotated.load("s"); got == nil || got.AccessToken != "a1" {
+		t.Fatal("an entry under the previous key did not read")
+	}
+	_ = rotated.save("t", &Login{Subject: "y", AccessToken: "a2"})
+	slot, _ := rotated.slot("t")
+	data, _, _ := store.Get(slot)
+	var env cacheEnvelope
+	_ = json.Unmarshal(data, &env)
+	if env.Kid != "k2" {
+		t.Fatalf("written under %s", env.Kid)
+	}
+	retired := newByteCache(store, staticKeys(t, map[string][]byte{"k2": k2}, "k2", index))
+	if got, _, _ := retired.load("s"); got != nil {
+		t.Fatal("an entry under a retired key read")
+	}
+	if _, err := NewStaticCacheKeyProvider(map[string][]byte{"k": make([]byte, 16)}, "k", index); err == nil {
+		t.Fatal("a 16-byte key was accepted")
+	}
+}
+
+// An application SessionStore keeps working, keyed by slot, in the clear,
+// with one warning; SetCacheStore without keys warns once too.
+func TestTokenCacheApplicationStoresWarnOnce(t *testing.T) {
+	stub := startProvider(t)
+	rp := mustCreate(t, stub.config(nil))
+	log := &captureLog{}
+	rp.SetLogger(log)
+	store := &recordingStore{MemorySessionStore: NewMemorySessionStore()}
+	rp.SetSessionStore(store)
+	rp.SetSessionStore(store)
+	completeSession(t, rp, "app-1")
+	if _, err := rp.SessionAccessToken("app-1"); err != nil {
+		t.Fatal(err)
+	}
+	if log.count() != 1 {
+		t.Fatalf("%d warnings", log.count())
+	}
+	other := mustCreate(t, stub.config(nil))
+	otherLog := &captureLog{}
+	other.SetLogger(otherLog)
+	other.SetCacheStore(NewMemoryCacheStore(0), nil)
+	completeSession(t, other, "app-2")
+	if _, err := other.SessionAccessToken("app-2"); err != nil || otherLog.count() != 1 {
+		t.Fatalf("%v, %d warnings", err, otherLog.count())
+	}
+	keyed := mustCreate(t, stub.config(nil))
+	keyedLog := &captureLog{}
+	keyed.SetLogger(keyedLog)
+	keyed.SetCacheStore(NewMemoryCacheStore(0), staticKeys(t, map[string][]byte{"k": randomKey(t)}, "k", randomKey(t)))
+	completeSession(t, keyed, "app-3")
+	if keyedLog.count() != 0 {
+		t.Fatal("a keyed store warned")
+	}
+}
+
+// Lifetimes are checked at the read; 0 turns one off.
+func TestTokenCacheLifetimes(t *testing.T) {
+	stub := startProvider(t)
+	for _, tc := range []struct {
+		name          string
+		idle, abs     float64
+		created, used float64
+		gone          bool
+	}{
+		{"fresh", 3600, 7200, -10, -10, false},
+		{"idle", 3600, 7200, -100, -3601, true},
+		{"absolute", 3600, 7200, -7201, -5, true},
+		{"idle off", 0, 7200, -100, -99999, false},
+		{"absolute off", 3600, 0, -99999999, -5, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rp := mustCreate(t, stub.config(map[string]any{"sessionIdleTimeoutSec": tc.idle, "sessionAbsoluteLifetimeSec": tc.abs}))
+			login := completeSession(t, rp, "s")
+			now := nowSec()
+			login.CreatedAt, login.LastUsedAt = now+tc.created, now+tc.used
+			if err := rp.SessionStore().Set("s", login); err != nil {
+				t.Fatal(err)
+			}
+			held, err := rp.Session("s")
+			if err != nil || (held == nil) != tc.gone {
+				t.Fatalf("held %v err %v", held != nil, err)
+			}
+			if tc.gone {
+				if raw, _ := rp.SessionStore().Get("s"); raw != nil {
+					t.Fatal("an expired entry was kept")
+				}
+				_, err := rp.SessionAccessToken("s")
+				wantErr(t, err, "no such session")
+			} else if tc.used < -lastUsedEvery && held.LastUsedAt < now-1 {
+				t.Fatal("the last use was not written back")
+			}
+		})
+	}
+	if _, err := Create(stub.config(map[string]any{"sessionIdleTimeoutSec": -1})); err == nil {
+		t.Fatal("a negative idle timeout was accepted")
+	}
+}
+
+type sharedPair struct {
+	stub     *providerStub
+	one, two *RelyingParty
+	store    *MemoryCacheStore
+}
+
+// twoProcesses is two relying parties over one backing store with the same
+// keys, as two processes of one application.
+func twoProcesses(t *testing.T) sharedPair {
+	t.Helper()
+	return twoProcessesHooked(t, nil)
+}
+
+// twoProcessesHooked fronts process one's token endpoint with hook.
+func twoProcessesHooked(t *testing.T, hook func(path string, body []byte)) sharedPair {
+	t.Helper()
+	stub := startProvider(t)
+	store := NewMemoryCacheStore(0)
+	keys := map[string][]byte{"k": randomKey(t)}
+	index := randomKey(t)
+	one := mustCreate(t, stub.config(nil))
+	if hook != nil {
+		one = frontedProvider(t, stub, hook)
+	}
+	two := mustCreate(t, stub.config(nil))
+	one.SetCacheStore(store, staticKeys(t, keys, "k", index))
+	two.SetCacheStore(store, staticKeys(t, keys, "k", index))
+	return sharedPair{stub: stub, one: one, two: two, store: store}
+}
+
+// Each event a receiver on one process takes removes exactly the sessions
+// its subject names, made by either process, and nothing else.
+func TestTokenCacheSharedSignalsRemoveExactlyTheirSessions(t *testing.T) {
+	type session struct {
+		id, user string
+		on       int
+	}
+	sessions := []session{{"a1", "alice", 1}, {"a2", "alice", 2}, {"b1", "bob", 1}, {"c1", "carol", 2}}
+	cases := []struct {
+		event string
+		subID func(iss string) map[string]any
+		gone  []string
+	}{
+		{Event["sessionRevoked"], func(iss string) map[string]any {
+			return map[string]any{"format": "complex", "user": map[string]any{"format": "iss_sub", "iss": iss, "sub": "alice"}, "session": map[string]any{"format": "opaque", "id": "sid-alice"}}
+		}, []string{"a1", "a2"}},
+		{Event["sessionRevoked"], func(iss string) map[string]any {
+			return map[string]any{"format": "complex", "user": map[string]any{"format": "iss_sub", "iss": iss, "sub": "alice"}, "session": map[string]any{"format": "opaque", "id": "sid-nobody"}}
+		}, nil},
+		{Event["sessionRevoked"], func(iss string) map[string]any {
+			return map[string]any{"format": "iss_sub", "iss": iss, "sub": "bob"}
+		}, []string{"b1"}},
+		{Event["credentialChange"], func(iss string) map[string]any {
+			return map[string]any{"format": "iss_sub", "iss": iss, "sub": "alice"}
+		}, []string{"a1", "a2"}},
+		{Event["tokenClaimsChange"], func(iss string) map[string]any {
+			return map[string]any{"format": "iss_sub", "iss": iss, "sub": "carol"}
+		}, []string{"c1"}},
+		{Event["sessionsRevoked"], func(iss string) map[string]any {
+			return map[string]any{"format": "email", "email": "Bob@example.com"}
+		}, []string{"b1"}},
+		{Event["accountDisabled"], func(iss string) map[string]any {
+			return map[string]any{"format": "iss_sub", "iss": iss, "sub": "alice"}
+		}, []string{"a1", "a2"}},
+		{Event["accountPurged"], func(iss string) map[string]any {
+			return map[string]any{"format": "iss_sub", "iss": iss, "sub": "carol"}
+		}, []string{"c1"}},
+		{Event["credentialCompromise"], func(iss string) map[string]any {
+			return map[string]any{"format": "iss_sub", "iss": iss, "sub": "bob"}
+		}, []string{"b1"}},
+		{Event["identifierChanged"], func(iss string) map[string]any {
+			return map[string]any{"format": "email", "email": "carol@example.com"}
+		}, []string{"c1"}},
+		{Event["assuranceLevelChange"], func(iss string) map[string]any {
+			return map[string]any{"format": "iss_sub", "iss": iss, "sub": "alice"}
+		}, nil},
+		{Event["accountDisabled"], func(string) map[string]any {
+			return map[string]any{"format": "iss_sub", "iss": "https://elsewhere", "sub": "alice"}
+		}, nil},
+	}
+	for i, tc := range cases {
+		t.Run(fmt.Sprintf("%d %s", i, tc.event[strings.LastIndex(tc.event, "/")+1:]), func(t *testing.T) {
+			pair := twoProcesses(t)
+			for _, s := range sessions {
+				rp := pair.one
+				if s.on == 2 {
+					rp = pair.two
+				}
+				signInAs(t, rp, s.user, s.id)
+			}
+			tx := startTransmitter(t)
+			receiver, err := NewSignalsReceiver(tx.url, func([]string, SignalEvent) {}, ReceiverOptions{
+				Headers:        func() map[string]string { return map[string]string{"authorization": "Bearer app-token"} },
+				PollIntervalMs: 60000,
+				Log:            quietLog{},
+				Cache:          pair.two,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := receiver.Start(); err != nil {
+				t.Fatal(err)
+			}
+			receiver.Stop()
+			tx.deliver(tc.event, tc.subID(tx.url), nil, nil, "", "")
+			if _, err := receiver.PollOnce(); err != nil {
+				t.Fatal(err)
+			}
+			for _, s := range sessions {
+				want := !containsString(tc.gone, s.id)
+				for _, rp := range []*RelyingParty{pair.one, pair.two} {
+					held, err := rp.Session(s.id)
+					if err != nil || (held != nil) != want {
+						t.Fatalf("%s seen from a process: held %v, want %v (%v)", s.id, held != nil, want, err)
+					}
+				}
+			}
+		})
+	}
+}
+
+// Without a Cache (and no Client) a receiver clears no cache entry: the
+// revocation is on only once the application configures it.
+func TestTokenCacheReceiverWithoutCacheClearsNothing(t *testing.T) {
+	pair := twoProcesses(t)
+	signInAs(t, pair.one, "alice", "a1")
+	tx := startTransmitter(t)
+	receiver, err := NewSignalsReceiver(tx.url, func([]string, SignalEvent) {}, ReceiverOptions{
+		Headers:        func() map[string]string { return map[string]string{"authorization": "Bearer app-token"} },
+		PollIntervalMs: 60000,
+		Log:            quietLog{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := receiver.Start(); err != nil {
+		t.Fatal(err)
+	}
+	receiver.Stop()
+	tx.deliver(Event["accountDisabled"], map[string]any{"format": "iss_sub", "iss": tx.url, "sub": "alice"}, nil, nil, "", "")
+	if _, err := receiver.PollOnce(); err != nil {
+		t.Fatal(err)
+	}
+	if held, _ := pair.one.Session("a1"); held == nil {
+		t.Fatal("a receiver with no cache removed a session")
+	}
+}
+
+func expireSoon(t *testing.T, rp *RelyingParty, id string) {
+	t.Helper()
+	held, err := rp.SessionStore().Get(id)
+	if err != nil || held == nil {
+		t.Fatal("no session to expire")
+	}
+	held.ExpiresAt = nowSec() + 5
+	if err := rp.SessionStore().Set(id, held); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Two processes refresh one session at once, many rounds, with a provider
+// that rotates refresh tokens: every caller gets a token, the session
+// survives, and the stored refresh token is the newest one.
+func TestTokenCacheParallelRefreshAcrossProcesses(t *testing.T) {
+	pair := twoProcesses(t)
+	pair.stub.mu.Lock()
+	pair.stub.rotateRefresh = true
+	pair.stub.mu.Unlock()
+	signInAs(t, pair.one, "alice", "shared")
+	for round := 0; round < 10; round++ {
+		expireSoon(t, pair.one, "shared")
+		var failures int64
+		release(8, func(g int) {
+			rp := pair.one
+			if g%2 == 1 {
+				rp = pair.two
+			}
+			if access, err := rp.SessionAccessToken("shared"); err != nil || access.AccessToken == "" {
+				atomic.AddInt64(&failures, 1)
+				t.Logf("round %d: %v", round, err)
+			}
+		})
+		if failures != 0 {
+			t.Fatalf("round %d: %d callers failed", round, failures)
+		}
+		held, _ := pair.two.Session("shared")
+		if held == nil {
+			t.Fatalf("round %d: the session was lost", round)
+		}
+		pair.stub.mu.Lock()
+		_, live := pair.stub.refresh[held.RefreshToken]
+		pair.stub.mu.Unlock()
+		if !live {
+			t.Fatalf("round %d: the stored refresh token is not the provider's current one", round)
+		}
+	}
+}
+
+// invalid_grant after another process rotated the token uses what that
+// process wrote; invalid_grant for the token still stored signs out.
+func TestTokenCacheInvalidGrantRereadsTheStore(t *testing.T) {
+	var pair sharedPair
+	var interleave atomic.Bool
+	pair = twoProcessesHooked(t, func(_ string, body []byte) {
+		// Process two rotates the token while process one's refresh of the
+		// same token is on its way to the provider.
+		if strings.Contains(string(body), "grant_type=refresh_token") && interleave.CompareAndSwap(true, false) {
+			if _, err := pair.two.SessionAccessToken("s"); err != nil {
+				t.Errorf("process two: %v", err)
+			}
+		}
+	})
+	pair.stub.mu.Lock()
+	pair.stub.rotateRefresh = true
+	pair.stub.mu.Unlock()
+	signInAs(t, pair.one, "alice", "s")
+	expireSoon(t, pair.one, "s")
+	interleave.Store(true)
+	got, err := pair.one.SessionAccessToken("s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rotated, _ := pair.two.Session("s")
+	if rotated == nil || got.AccessToken != rotated.AccessToken {
+		t.Fatal("process one did not use the tokens process two wrote")
+	}
+	// The stored token is spent behind the cache's back: signed out.
+	pair.stub.mu.Lock()
+	delete(pair.stub.refresh, rotated.RefreshToken)
+	pair.stub.mu.Unlock()
+	expireSoon(t, pair.one, "s")
+	_, err = pair.one.SessionAccessToken("s")
+	if oe := wantErr(t, err, "refresh was refused"); oe.OAuthError != "invalid_grant" {
+		t.Fatal(oe)
+	}
+	if held, _ := pair.two.Session("s"); held != nil {
+		t.Fatal("a refused session was kept")
+	}
+}
+
+// Sign-out and revocation in one process race refreshes in the other: a
+// session removed stays removed.
+func TestTokenCacheSignOutRacingRefreshAcrossProcesses(t *testing.T) {
+	for round := 0; round < 20; round++ {
+		pair := twoProcesses(t)
+		signInAs(t, pair.one, "alice", "s")
+		expireSoon(t, pair.one, "s")
+		release(4, func(g int) {
+			switch g {
+			case 0:
+				_ = pair.two.RemoveSession("s")
+			case 1:
+				_, _ = pair.two.RevokeCachedSessions("", "alice", "", false)
+			default:
+				_, _ = pair.one.SessionAccessToken("s")
+			}
+		})
+		if held, _ := pair.one.Session("s"); held != nil {
+			t.Fatalf("round %d: a removed session came back", round)
+		}
+	}
+}
+
+// The memory store under concurrent use with indexes and a bound.
+func TestTokenCacheMemoryStoreBoundAndCAS(t *testing.T) {
+	store := NewMemoryCacheStore(4)
+	for i := 0; i < 10; i++ {
+		_ = store.Set(fmt.Sprint(i), []byte("v"))
+		if i%3 == 0 {
+			_ = store.Delete(fmt.Sprint(i))
+		}
+	}
+	if store.Len() > 4 {
+		t.Fatalf("%d entries over a bound of 4", store.Len())
+	}
+	_, v, _ := store.Get("9")
+	if ok, _ := store.CompareAndSet("9", v, []byte("w")); !ok {
+		t.Fatal("CAS at the read version failed")
+	}
+	if ok, _ := store.CompareAndSet("9", v, []byte("x")); ok {
+		t.Fatal("CAS at a stale version wrote")
+	}
+	if ok, _ := store.CompareAndSet("new", "", []byte("y")); !ok {
+		t.Fatal("CAS of an absent slot failed")
+	}
+	var wins int64
+	_, v, _ = store.Get("new")
+	release(16, func(int) {
+		if ok, _ := store.CompareAndSet("new", v, []byte("z")); ok {
+			atomic.AddInt64(&wins, 1)
+		}
+	})
+	if wins != 1 {
+		t.Fatalf("%d CAS winners", wins)
+	}
+}
+
+// Nothing printed holds a token, secret, session identifier or key.
+func TestTokenCacheRedaction(t *testing.T) {
+	stub := startProvider(t)
+	stub.dpopAlgs = []string{"ES256"}
+	rp := mustCreate(t, stub.config(map[string]any{"dpop": "auto"}))
+	login := completeSession(t, rp, "cookie-value-xyz")
+	txn, _ := rp.Authorize()
+	access, _ := rp.SessionAccessToken("cookie-value-xyz")
+	keys, _ := NewRandomCacheKeyProvider()
+	static := staticKeys(t, map[string][]byte{"k": bytes.Repeat([]byte{0x41}, 32)}, "k", bytes.Repeat([]byte{0x42}, 32))
+	values := []any{login, *login, access, txn, *txn, rp, keys, static, rp.SessionStore(), tokenResponse{AccessToken: login.AccessToken, RefreshToken: login.RefreshToken}}
+	if rp.dpop != nil {
+		values = append(values, rp.dpop)
+	}
+	secrets := []string{login.AccessToken, login.RefreshToken, login.IDToken, "cookie-value-xyz", txn.CodeVerifier, txn.Nonce, txn.State, testSecret, "AAAAAAAA", "QUFBQUFB"}
+	for _, value := range values {
+		for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q"} {
+			printed := fmt.Sprintf(verb, value)
+			for _, secret := range secrets {
+				if secret != "" && strings.Contains(printed, secret) {
+					t.Fatalf("%s of %T printed a secret: %s", verb, value, printed)
+				}
+			}
+		}
+	}
+	if !strings.Contains(fmt.Sprint(login), "Subject:"+login.Subject) {
+		t.Fatal("redaction hid the subject too")
+	}
+	// Errors from the cache name no token either.
+	_, err := rp.SessionAccessToken("no-such")
+	if err == nil || strings.Contains(err.Error(), "no-such") {
+		t.Fatalf("error %v", err)
+	}
+}
+
+// Wiping: a destroyed random provider's keys are zero and its entries no
+// longer open.
+func TestTokenCacheDestroyWipesTheKey(t *testing.T) {
+	keys, err := NewRandomCacheKeyProvider()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := keys.key
+	cache := newByteCache(NewMemoryCacheStore(0), keys)
+	_ = cache.save("s", &Login{AccessToken: "a"})
+	keys.Destroy()
+	if !bytes.Equal(key, make([]byte, 32)) {
+		t.Fatal("the key bytes were not overwritten")
+	}
+	if got, _, _ := cache.load("s"); got != nil {
+		t.Fatal("an entry opened after the key was destroyed")
+	}
+}
+
+// The hardening helper is opt-in: nothing calls it, and calling it works
+// where it is supported.
+func TestHardenProcessIsOptIn(t *testing.T) {
+	err := HardenProcess()
+	switch runtime.GOOS {
+	case "linux", "darwin", "freebsd", "netbsd", "openbsd":
+		if err != nil {
+			t.Fatal(err)
+		}
+	default:
+		if err == nil {
+			t.Fatal("an unsupported system reported hardening")
+		}
+	}
+	if err := LockMemory(nil); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -205,6 +205,18 @@ func applySettings(cfg map[string]any) error {
 		return err
 	}
 	cfg["maxIdTokenAgeSec"] = age
+	// The session cache's lifetimes, checked when an entry is read; 0 turns
+	// that one off (docs/token-cache.md).
+	idle, err := numberSetting(cfg, "sessionIdleTimeoutSec", DefaultSessionIdleTimeoutSec, true)
+	if err != nil {
+		return err
+	}
+	cfg["sessionIdleTimeoutSec"] = idle
+	absolute, err := numberSetting(cfg, "sessionAbsoluteLifetimeSec", DefaultSessionAbsoluteLifetimeSec, true)
+	if err != nil {
+		return err
+	}
+	cfg["sessionAbsoluteLifetimeSec"] = absolute
 	if v, ok := cfg["idTokenSigningAlgs"]; ok && v != nil {
 		var list []string
 		if text, isText := v.(string); isText {
@@ -475,7 +487,7 @@ func ResolveConfig(raw map[string]any, baseDir string) (map[string]any, error) {
 		out["postLogoutRedirectUri"] = post
 	}
 	out["scopes"] = scopes
-	for _, key := range []string{"idTokenSignedResponseAlg", "par", "dpop", "dpopAlg", "privateKeyKid", "allowCbcJwe", "idTokenEncryptedResponseAlg", "idTokenEncryptedResponseEnc", "userinfoEncryptedResponseAlg", "userinfoEncryptedResponseEnc", "clockToleranceSec", "maxIdTokenAgeSec", "idTokenSigningAlgs", "requireIdTokenTypAndAtHash", "acrValues"} {
+	for _, key := range []string{"idTokenSignedResponseAlg", "par", "dpop", "dpopAlg", "privateKeyKid", "allowCbcJwe", "idTokenEncryptedResponseAlg", "idTokenEncryptedResponseEnc", "userinfoEncryptedResponseAlg", "userinfoEncryptedResponseEnc", "clockToleranceSec", "maxIdTokenAgeSec", "sessionIdleTimeoutSec", "sessionAbsoluteLifetimeSec", "idTokenSigningAlgs", "requireIdTokenTypAndAtHash", "acrValues"} {
 		if v, ok := raw[key]; ok && v != nil {
 			out[key] = v
 		}

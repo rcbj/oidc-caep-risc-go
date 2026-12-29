@@ -53,10 +53,15 @@ type ReceiverOptions struct {
 	EventsRequested []string
 	EndOn           []string
 	Index           *SessionIndex
-	Description     string
-	PollIntervalMs  int
-	MaxEvents       int
-	Log             Logger
+	// Cache is the relying party whose session cache the events in
+	// CacheRevocationEvents clear, through its store, so every process
+	// sharing that store loses the sessions. It defaults to Client; with
+	// neither, events clear no cache.
+	Cache          *RelyingParty
+	Description    string
+	PollIntervalMs int
+	MaxEvents      int
+	Log            Logger
 }
 
 type flight struct {
@@ -81,6 +86,7 @@ type SignalsReceiver struct {
 	maxEvents       int
 	log             Logger
 	index           *SessionIndex
+	cache           *RelyingParty
 	subjectsOn      bool
 
 	added     map[string]bool
@@ -143,6 +149,10 @@ func NewSignalsReceiver(transmitter string, onEnd func([]string, SignalEvent), o
 	if index == nil {
 		index = NewSessionIndex(0)
 	}
+	cache := opts.Cache
+	if cache == nil {
+		cache = opts.Client
+	}
 	receiver := &SignalsReceiver{
 		transmitter:     strings.TrimRight(transmitter, "/"),
 		onEnd:           onEnd,
@@ -157,6 +167,7 @@ func NewSignalsReceiver(transmitter string, onEnd func([]string, SignalEvent), o
 		maxEvents:       maxEvents,
 		log:             log,
 		index:           index,
+		cache:           cache,
 		subjectsOn:      subjectsOn(opts.Client),
 		added:           map[string]bool{},
 		errs:            map[string]map[string]string{},
@@ -743,6 +754,7 @@ func (r *SignalsReceiver) handle(jti, token string) error {
 				}
 			}
 		}
+		r.revokeCached(eventType, subject)
 		r.mu.Lock()
 		handlers := append([]func(SignalEvent){}, r.handlers[eventType]...)
 		star := append([]func(SignalEvent){}, r.handlers["*"]...)
@@ -759,6 +771,19 @@ func (r *SignalsReceiver) handle(jti, token string) error {
 		}
 	}
 	return nil
+}
+
+// revokeCached removes the session cache entries an event names, through
+// the store, whether or not the event ends local sessions (endOn): a
+// credential or claims change leaves the application's own session alone,
+// and its next SessionAccessToken signs in again.
+func (r *SignalsReceiver) revokeCached(eventType string, subject map[string]string) {
+	if r.cache == nil || !containsString(CacheRevocationEvents, eventType) {
+		return
+	}
+	if _, err := r.cache.RevokeCachedSessions(subject["idpSession"], subject["person"], subject["email"], eventType == Event["sessionRevoked"]); err != nil {
+		r.log.Warn("ssf: the session cache entries of an event's subject were not all removed: " + err.Error())
+	}
 }
 
 func overlaps(got, want []string) bool {
