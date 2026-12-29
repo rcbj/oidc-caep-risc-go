@@ -11,10 +11,12 @@ package oidc
 //     whose alg is any other; it unwraps the content encryption key and
 //     decrypts the content (A128GCM, A192GCM, A256GCM, and the A*CBC-HS*
 //     ones when the caller allowed them).
-//   - iya: this library's own code (jwe.go), for the algorithms no
-//     released, non-experimental library supports yet: ML-KEM with the
-//     KMAC256 derivation of draft-ietf-jose-pqc-kem, and HPKE
-//     (draft-ietf-jose-hpke-encrypt) on every KEM. These are dispatched on
+//   - iya: this library's own code (jwe.go): ML-KEM with the KMAC256
+//     derivation of draft-ietf-jose-pqc-kem, which no released jwx has,
+//     and HPKE (draft-ietf-jose-hpke-encrypt) on every KEM; jwx v4.9.0's
+//     core names only HPKE-0/1/2/3/4/7-KE, and
+//     TestJWEHPKEKERowsJWXDoesNotYetOpen fails once jwe.Decrypt opens every
+//     vector of one of those, so it can move. These are dispatched on
 //     the protected header's alg before jwx is called, and jwe.go also
 //     decrypts their content.
 //
@@ -36,7 +38,7 @@ import (
 
 const (
 	jwePendingMLKEM = "ML-KEM JWE (draft-ietf-jose-pqc-kem, KMAC256 key derivation) in a released, non-experimental jwx module (none at jwx v4.9.0)"
-	jwePendingHPKE  = "HPKE JWE (draft-ietf-jose-hpke-encrypt) as a stable jwx feature with every suite, ML-KEM-512 and DHKEM(X448) included (experimental at jwx v4.9.0)"
+	jwePendingHPKE  = "a jwx release whose jwe.Decrypt opens this suite's draft-ietf-jose-hpke-encrypt vectors (jwx v4.9.0 core names HPKE-0/1/2/3/4/7-KE only, without the Integrated mode, the post-quantum and hybrid KEMs, ML-KEM-512 or DHKEM(X448))"
 )
 
 // jweProviders is the only place a JWE provider is chosen, by key

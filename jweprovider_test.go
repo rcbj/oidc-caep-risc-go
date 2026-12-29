@@ -383,34 +383,50 @@ func TestJWEEmbeddedNewlineIsRefused(t *testing.T) {
 	}
 }
 
-// PROBE (logs only): whether jwx core's jwe.Decrypt opens the HPKE-n-KE
-// vectors it has names for. A row moves to standard only when every one of
-// its vectors opens.
-func TestJWEHPKEKEThroughJWXProbe(t *testing.T) {
+// jwx core v4.9.0 has key encryption names for some HPKE-n-KE suites. Such
+// a row moves to standard only when jwe.Decrypt opens every one of its
+// valid vectors; this test fails when that happens for a row still iya, so
+// the move is a checklist item rather than a guess.
+func TestJWEHPKEKERowsJWXDoesNotYetOpen(t *testing.T) {
+	valid := map[string]int{}
+	opened := map[string]int{}
 	for _, v := range loadJWEVectors(t) {
-		if !strings.HasPrefix(v.Alg, "HPKE-") || !strings.HasSuffix(v.Alg, "-KE") {
+		if !strings.HasPrefix(v.Alg, "HPKE-") || !strings.HasSuffix(v.Alg, "-KE") || !v.valid() {
 			continue
 		}
 		algorithm, ok := jwa.LookupKeyEncryptionAlgorithm(v.Alg)
 		if !ok {
 			continue
 		}
+		valid[v.Alg]++
 		var raw any
-		var err error
 		switch v.PrivateJWK["kty"] {
 		case "EC":
-			raw, err = ecdhPrivateFromJWK(v.PrivateJWK)
+			if key, err := ecdhPrivateFromJWK(v.PrivateJWK); err == nil {
+				raw = key
+			}
 		case "OKP":
-			var d []byte
-			if d, err = jwkBytes(v.PrivateJWK, "d"); err == nil && v.PrivateJWK["crv"] == "X25519" {
-				raw, err = ecdh.X25519().NewPrivateKey(d)
+			if d, err := jwkBytes(v.PrivateJWK, "d"); err == nil && v.PrivateJWK["crv"] == "X25519" {
+				if key, err := ecdh.X25519().NewPrivateKey(d); err == nil {
+					raw = key
+				}
 			}
 		}
-		if raw == nil || err != nil {
-			t.Logf("PROBE %s: no key (%v)", v.file, err)
+		if raw == nil {
 			continue
 		}
 		plaintext, err := jwe.Decrypt([]byte(v.JWE), jwe.WithKey(algorithm, raw))
-		t.Logf("PROBE %s valid=%v opened=%v err=%v", v.file, v.valid(), err == nil && string(plaintext) == v.Plaintext, err)
+		if err == nil && string(plaintext) == v.Plaintext {
+			opened[v.Alg]++
+		}
+	}
+	if len(valid) == 0 {
+		t.Fatal("no HPKE-n-KE vector has a jwx name")
+	}
+	for alg, n := range valid {
+		t.Logf("%s: jwx opens %d of %d vectors", alg, opened[alg], n)
+		if opened[alg] == n && jweProviderOf(alg) == joseIya {
+			t.Errorf("%s: jwx core opens every vector; move it to standard in jweProviders", alg)
+		}
 	}
 }
