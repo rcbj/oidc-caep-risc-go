@@ -11,12 +11,14 @@ package oidc
 //     whose alg is any other; it unwraps the content encryption key and
 //     decrypts the content (A128GCM, A192GCM, A256GCM, and the A*CBC-HS*
 //     ones when the caller allowed them).
+//     The classical HPKE key encryption rows (HPKE-0/1/2/3/7-KE) are jwx
+//     core's too.
 //   - iya: this library's own code (jwe.go): ML-KEM with the KMAC256
 //     derivation of draft-ietf-jose-pqc-kem, which no released jwx has,
-//     and HPKE (draft-ietf-jose-hpke-encrypt) on every KEM; jwx v4.9.0's
-//     core names only HPKE-0/1/2/3/4/7-KE, and
-//     TestJWEHPKEKERowsJWXDoesNotYetOpen fails once jwe.Decrypt opens every
-//     vector of one of those, so it can move. These are dispatched on
+//     and the other HPKE suites (draft-ietf-jose-hpke-encrypt): the
+//     Integrated mode, DHKEM(X448), ML-KEM-512 and the post-quantum and
+//     hybrid KEMs. TestJWEHPKEKERowsJWXDoesNotYetOpen fails if jwx core
+//     opens every vector of an iya row it has a name for. These are dispatched on
 //     the protected header's alg before jwx is called, and jwe.go also
 //     decrypts their content.
 //
@@ -30,6 +32,7 @@ package oidc
 // in testdata/outbound/jwe; jweprovider_test.go lists every iya row.
 
 import (
+	"crypto/ecdh"
 	"strings"
 
 	"github.com/lestrrat-go/jwx/v4/jwa"
@@ -38,7 +41,7 @@ import (
 
 const (
 	jwePendingMLKEM = "ML-KEM JWE (draft-ietf-jose-pqc-kem, KMAC256 key derivation) in a released, non-experimental jwx module (none at jwx v4.9.0)"
-	jwePendingHPKE  = "a jwx release whose jwe.Decrypt opens this suite's draft-ietf-jose-hpke-encrypt vectors (jwx v4.9.0 core names HPKE-0/1/2/3/4/7-KE only, without the Integrated mode, the post-quantum and hybrid KEMs, ML-KEM-512 or DHKEM(X448))"
+	jwePendingHPKE  = "this suite in a released, non-experimental jwx module (jwx v4.9.0 core has HPKE-0/1/2/3/4/7-KE key encryption only: not the Integrated mode, DHKEM(X448), ML-KEM-512, or the post-quantum and hybrid KEMs, which are in the experimental github.com/jwx-go/hpkepq)"
 )
 
 // jweProviders is the only place a JWE provider is chosen, by key
@@ -50,6 +53,14 @@ var jweProviders = func() map[string]joseRow {
 		"ECDH-ES+A128KW": {joseStandard, ""},
 		"ECDH-ES+A192KW": {joseStandard, ""},
 		"ECDH-ES+A256KW": {joseStandard, ""},
+		// HPKE key encryption in jwx core (draft-ietf-jose-hpke-encrypt):
+		// DHKEM(P-256/384/521, X25519); every vector opens through
+		// jwe.Decrypt (TestJWEProviderRoutesEveryVector).
+		"HPKE-0-KE": {joseStandard, ""},
+		"HPKE-1-KE": {joseStandard, ""},
+		"HPKE-2-KE": {joseStandard, ""},
+		"HPKE-3-KE": {joseStandard, ""},
+		"HPKE-7-KE": {joseStandard, ""},
 	}
 	for _, alg := range JWEKeyManagementAlgs {
 		if _, ok := rows[alg]; ok {
@@ -73,14 +84,14 @@ func jweProviderOf(alg string) string {
 // joseDecryptJWE opens a compact JWE whose alg is a standard row with jwx,
 // under the key decryptJWE chose; header is its protected header, already
 // decoded. decryptJWE has decoded the five segments strictly; the header's
-// own base64url members (epk's x and y, apu, apv) are checked strictly here,
+// own base64url members (epk's x and y, apu, apv, ek) are checked strictly here,
 // before jwx decodes them. Every failure is errJWEDecrypt.
 func joseDecryptJWE(token, alg string, header map[string]any, key *decryptionKey) ([]byte, error) {
 	algorithm, ok := jwa.LookupKeyEncryptionAlgorithm(alg)
 	if !ok || jweProviderOf(alg) != joseStandard {
 		return nil, errJWEDecrypt
 	}
-	for _, name := range []string{"apu", "apv"} {
+	for _, name := range []string{"apu", "apv", "ek"} {
 		if _, err := headerBytes(header, name); err != nil {
 			return nil, errJWEDecrypt
 		}
@@ -104,8 +115,18 @@ func joseDecryptJWE(token, alg string, header map[string]any, key *decryptionKey
 			return nil, errJWEDecrypt
 		}
 		raw = priv
-	case strings.HasPrefix(alg, "ECDH-ES") && key.kty == "EC":
+	case (strings.HasPrefix(alg, "ECDH-ES") || strings.HasPrefix(alg, "HPKE-")) && key.kty == "EC":
 		priv, err := ecdhPrivateFromJWK(key.jwk)
+		if err != nil {
+			return nil, errJWEDecrypt
+		}
+		raw = priv
+	case strings.HasPrefix(alg, "HPKE-") && key.kty == "OKP" && key.crv == "X25519":
+		d, err := jwkBytes(key.jwk, "d")
+		if err != nil {
+			return nil, errJWEDecrypt
+		}
+		priv, err := ecdh.X25519().NewPrivateKey(d)
 		if err != nil {
 			return nil, errJWEDecrypt
 		}

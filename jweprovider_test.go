@@ -82,7 +82,7 @@ func TestJWEIyaRowsAndWhatTheyWaitFor(t *testing.T) {
 	}
 	var want []string
 	for _, alg := range JWEKeyManagementAlgs {
-		if strings.HasPrefix(alg, "ML-KEM-") || strings.HasPrefix(alg, "HPKE-") {
+		if strings.HasPrefix(alg, "ML-KEM-") || (strings.HasPrefix(alg, "HPKE-") && !containsString([]string{"HPKE-0-KE", "HPKE-1-KE", "HPKE-2-KE", "HPKE-3-KE", "HPKE-7-KE"}, alg)) {
 			want = append(want, alg)
 		}
 	}
@@ -384,9 +384,9 @@ func TestJWEEmbeddedNewlineIsRefused(t *testing.T) {
 }
 
 // jwx core v4.9.0 has key encryption names for some HPKE-n-KE suites. Such
-// a row moves to standard only when jwe.Decrypt opens every one of its
-// valid vectors; this test fails when that happens for a row still iya, so
-// the move is a checklist item rather than a guess.
+// a row is standard only because jwe.Decrypt opens every one of its valid
+// vectors; this test fails when that holds for a row still iya, or stops
+// holding for a standard one.
 func TestJWEHPKEKERowsJWXDoesNotYetOpen(t *testing.T) {
 	valid := map[string]int{}
 	opened := map[string]int{}
@@ -427,6 +427,9 @@ func TestJWEHPKEKERowsJWXDoesNotYetOpen(t *testing.T) {
 		t.Logf("%s: jwx opens %d of %d vectors", alg, opened[alg], n)
 		if opened[alg] == n && jweProviderOf(alg) == joseIya {
 			t.Errorf("%s: jwx core opens every vector; move it to standard in jweProviders", alg)
+		}
+		if opened[alg] != n && jweProviderOf(alg) == joseStandard {
+			t.Errorf("%s is a standard row, and jwx opens %d of its %d vectors", alg, opened[alg], n)
 		}
 	}
 }
