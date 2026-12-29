@@ -83,7 +83,7 @@ func VerifyCompactJWS(token string, keys []map[string]any) (map[string]any, map[
 		if keyErr != nil {
 			return nil, nil, keyErr
 		}
-		if VerifySignature(key, alg, data, signature) {
+		if verifyTokenWithJWK(token, alg, jwk, key, data, signature) {
 			return header, payload, nil
 		}
 	}

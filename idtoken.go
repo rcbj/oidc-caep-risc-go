@@ -164,7 +164,9 @@ func signatureOK(token, alg string, jwks []map[string]any, secret string) (bool,
 		if err := hmacSecretLongEnough(secret, alg); err != nil {
 			return false, err
 		}
-		return VerifySignature([]byte(secret), alg, signing, sig), nil
+		// jwx parses the token and checks the MAC (joseprovider.go).
+		_, err := joseVerifyCompact(token, alg, []byte(secret))
+		return err == nil, nil
 	}
 	header, err := decodePart(token, 0, "header")
 	if err != nil {
@@ -183,7 +185,7 @@ func signatureOK(token, alg string, jwks []map[string]any, secret string) (bool,
 		if keyErr != nil {
 			continue
 		}
-		if VerifySignature(key, alg, signing, sig) {
+		if verifyTokenWithJWK(token, alg, jwk, key, signing, sig) {
 			return true, nil
 		}
 	}

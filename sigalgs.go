@@ -7,9 +7,10 @@ package oidc
 // (RFC 8812), EdDSA on Ed448 (RFC 8037, RFC 8032), ML-DSA (FIPS 204,
 // RFC 9964), SLH-DSA (FIPS 205) and composite ML-DSA
 // (draft-ietf-jose-pq-composite-sigs-03 and -07, RFC 10073's message
-// representative). ML-DSA is Go's own crypto/mldsa; Ed448, SLH-DSA and
-// secp256k1 are not in the standard library and come from
-// github.com/cloudflare/circl and github.com/decred/dcrd/dcrec/secp256k1.
+// representative). ML-DSA is Go's own crypto/mldsa; Ed448 and SLH-DSA are not
+// in the standard library and come from github.com/cloudflare/circl. ES256K
+// and the other classic JWS algorithms are verified by jwx
+// (joseprovider.go); what is here is the iya provider's arithmetic.
 
 import (
 	"crypto/ecdsa"
@@ -25,8 +26,6 @@ import (
 
 	"github.com/cloudflare/circl/sign/ed448"
 	"github.com/cloudflare/circl/sign/slhdsa"
-	"github.com/decred/dcrd/dcrec/secp256k1/v4"
-	secp256k1ecdsa "github.com/decred/dcrd/dcrec/secp256k1/v4/ecdsa"
 )
 
 // akpPublicKey is a public key of the JOSE key type AKP (RFC 9964): an
@@ -37,11 +36,14 @@ type akpPublicKey struct {
 	Pub []byte
 }
 
+// VerifyJOSE is the iya JWS verifier's check (joseprovider.go): the
+// signature over msg under alg, with the key bound to alg.
+func (k *akpPublicKey) VerifyJOSE(alg string, msg, sig []byte) bool {
+	return verifyAKP(k, alg, msg, sig)
+}
+
 // ed448PublicKey is an Ed448 public key (RFC 8032, 57 octets).
 type ed448PublicKey []byte
-
-// secp256k1PublicKey is a secp256k1 public key (RFC 8812, ES256K).
-type secp256k1PublicKey struct{ key *secp256k1.PublicKey }
 
 type mldsaSet struct {
 	params    func() mldsa.Parameters
@@ -192,42 +194,12 @@ func ed448FromX(x []byte) (ed448PublicKey, error) {
 	return ed448PublicKey(append([]byte(nil), x...)), nil
 }
 
-// secp256k1FromXY reads the x and y of an EC secp256k1 JWK; the point must be
-// on the curve.
-func secp256k1FromXY(x, y []byte) (*secp256k1PublicKey, error) {
-	if len(x) != 32 || len(y) != 32 {
-		return nil, errors.New("a secp256k1 coordinate is 32 octets")
-	}
-	point := append(append([]byte{0x04}, x...), y...)
-	key, err := secp256k1.ParsePubKey(point)
-	if err != nil {
-		return nil, errors.New("the secp256k1 point is not on the curve")
-	}
-	return &secp256k1PublicKey{key: key}, nil
-}
-
 // verifyEd448 is PureEdDSA on Ed448 with an empty context.
 func verifyEd448(pub ed448PublicKey, msg, sig []byte) bool {
 	if len(pub) != ed448.PublicKeySize || len(sig) != ed448.SignatureSize {
 		return false
 	}
 	return ed448.Verify(ed448.PublicKey(pub), msg, sig, "")
-}
-
-// verifyES256K checks a 64-octet r || s ECDSA signature over SHA-256(msg).
-func verifyES256K(pub *secp256k1PublicKey, msg, sig []byte) bool {
-	if pub == nil || pub.key == nil || len(sig) != 64 {
-		return false
-	}
-	var r, s secp256k1.ModNScalar
-	if overflow := r.SetByteSlice(sig[:32]); overflow || r.IsZero() {
-		return false
-	}
-	if overflow := s.SetByteSlice(sig[32:]); overflow || s.IsZero() {
-		return false
-	}
-	digest := sha256.Sum256(msg)
-	return secp256k1ecdsa.NewSignature(&r, &s).Verify(digest[:], pub.key)
 }
 
 // verifyAKP checks an ML-DSA, SLH-DSA or composite signature. The key must be
