@@ -10,6 +10,8 @@ package oidc
 // representative). ML-DSA is Go's own crypto/mldsa; Ed448, SLH-DSA and
 // secp256k1 are not in the standard library and come from
 // github.com/cloudflare/circl and github.com/decred/dcrd/dcrec/secp256k1.
+// This is the iya provider's arithmetic (joseprovider.go); the classic JWS
+// algorithms other than ES256K are verified by jwx.
 
 import (
 	"crypto/ecdsa"
@@ -19,7 +21,6 @@ import (
 	"crypto/sha256"
 	"crypto/sha3"
 	"crypto/sha512"
-	"encoding/base64"
 	"errors"
 	"math/big"
 
@@ -37,11 +38,22 @@ type akpPublicKey struct {
 	Pub []byte
 }
 
+// VerifyJOSE is the iya JWS verifier's check (joseprovider.go): the
+// signature over msg under alg, with the key bound to alg.
+func (k *akpPublicKey) VerifyJOSE(alg string, msg, sig []byte) bool {
+	return verifyAKP(k, alg, msg, sig)
+}
+
 // ed448PublicKey is an Ed448 public key (RFC 8032, 57 octets).
 type ed448PublicKey []byte
 
 // secp256k1PublicKey is a secp256k1 public key (RFC 8812, ES256K).
 type secp256k1PublicKey struct{ key *secp256k1.PublicKey }
+
+// VerifyJOSE is the iya JWS verifier's check for ES256K (joseprovider.go).
+func (k *secp256k1PublicKey) VerifyJOSE(alg string, msg, sig []byte) bool {
+	return alg == "ES256K" && verifyES256K(k, msg, sig)
+}
 
 type mldsaSet struct {
 	params    func() mldsa.Parameters
@@ -105,7 +117,7 @@ func jwkText(v any) string {
 }
 
 func strictB64URL(s string) ([]byte, error) {
-	return base64.RawURLEncoding.Strict().DecodeString(s)
+	return joseDecode(s)
 }
 
 // jwkFitsAlg reports whether a JWK may verify alg: the key type, the curve

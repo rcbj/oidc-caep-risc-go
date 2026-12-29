@@ -13,6 +13,10 @@ package oidc
 // A192CBC-HS384 and A256CBC-HS512 only when allowCbcJwe is on. Every
 // cryptographic failure is the same error (errJWEDecrypt).
 //
+// decryptJWE is the policy; who opens the JWE is jweprovider.go's table:
+// jwx for RSA-OAEP-256 and ECDH-ES(+A*KW), the code below for ML-KEM and
+// HPKE (the iya rows).
+//
 // Go's crypto/hpke provides DHKEM(P-256/384/521, X25519), ML-KEM-768/1024 and
 // the MLKEM768-X25519 (X-Wing), MLKEM768-P256 and MLKEM1024-P384 hybrids with
 // the SHAKE256 KDF. ML-KEM-512 (HPKE-14 and the JOSE ML-KEM-512 algorithms)
@@ -21,7 +25,6 @@ package oidc
 // (HPKE-5, HPKE-6) is circl's HPKE.
 
 import (
-	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdh"
@@ -38,7 +41,6 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"hash"
@@ -124,7 +126,7 @@ func jwkBytes(jwk map[string]any, name string) ([]byte, error) {
 	if text == "" {
 		return nil, fmt.Errorf("the key has no %s", name)
 	}
-	raw, err := base64.RawURLEncoding.Strict().DecodeString(text)
+	raw, err := joseDecode(text)
 	if err != nil {
 		return nil, fmt.Errorf("the key's %s is not base64url", name)
 	}
@@ -141,6 +143,15 @@ func newDecryptionKey(jwk map[string]any) (*decryptionKey, error) {
 	}
 	if key.alg != "" && !isJWEAlg(key.alg) {
 		return nil, fmt.Errorf("the encryption key %s names alg %s, which this client does not decrypt", key.kid, key.alg)
+	}
+	// Every base64url member present is decoded strictly, the ones this
+	// client does not use to decrypt included.
+	for _, name := range []string{"n", "e", "d", "p", "q", "dp", "dq", "qi", "x", "y", "pub", "priv"} {
+		if _, present := jwk[name]; present {
+			if _, err := jwkBytes(jwk, name); err != nil {
+				return nil, fmt.Errorf("the encryption key %s: %w", key.kid, err)
+			}
+		}
 	}
 	switch key.kty {
 	case "RSA":
@@ -297,19 +308,21 @@ func decryptJWE(token string, keys []*decryptionKey, opts jweOptions) ([]byte, m
 	if len(parts) != 5 {
 		return nil, nil, errors.New("the token is not a compact JWE")
 	}
-	strict := base64.RawURLEncoding.Strict()
-	headerRaw, err := strict.DecodeString(parts[0])
+	// joseDecode: the base64url alphabet only, no padding, unused trailing
+	// bits zero.
+	headerRaw, err := joseDecode(parts[0])
 	if err != nil {
 		return nil, nil, errors.New("the JWE header is not base64url")
 	}
-	var header map[string]any
-	dec := json.NewDecoder(bytes.NewReader(headerRaw))
-	if err := dec.Decode(&header); err != nil {
+	// joseObject refuses a repeated member name and trailing data, so the
+	// header this client checks is the one every provider reads.
+	header, err := joseObject(headerRaw)
+	if err != nil {
 		return nil, nil, errors.New("the JWE header is not a JSON object")
 	}
 	segments := make([][]byte, 4)
 	for i := 1; i < 5; i++ {
-		if segments[i-1], err = strict.DecodeString(parts[i]); err != nil {
+		if segments[i-1], err = joseDecode(parts[i]); err != nil {
 			return nil, nil, errors.New("a JWE segment is not base64url")
 		}
 	}
@@ -358,7 +371,10 @@ func decryptJWE(token string, keys []*decryptionKey, opts jweOptions) ([]byte, m
 	for _, key := range candidates {
 		var plaintext []byte
 		var err error
-		if integrated {
+		if jweProviderOf(alg) == joseStandard {
+			// jwx (jweprovider.go).
+			plaintext, err = joseDecryptJWE(token, alg, header, key)
+		} else if integrated {
 			if len(iv) != 0 || len(tag) != 0 {
 				return nil, nil, errJWEDecrypt
 			}
@@ -402,29 +418,16 @@ func headerBytes(header map[string]any, name string) ([]byte, error) {
 		}
 		return nil, nil
 	}
-	raw, err := base64.RawURLEncoding.Strict().DecodeString(text)
+	raw, err := joseDecode(text)
 	if err != nil {
 		return nil, errJWEDecrypt
 	}
 	return raw, nil
 }
 
-// unwrapCEK recovers the content encryption key.
+// unwrapCEK recovers the content encryption key of an iya row (ML-KEM,
+// HPKE-n-KE); jwx unwraps the standard rows (jweprovider.go).
 func unwrapCEK(key *decryptionKey, alg, enc string, header map[string]any, encryptedKey []byte) ([]byte, error) {
-	switch {
-	case alg == "RSA-OAEP-256":
-		priv, err := rsaPrivateFromJWK(key.jwk)
-		if err != nil {
-			return nil, errJWEDecrypt
-		}
-		cek, err := rsa.DecryptOAEP(sha256.New(), nil, priv, encryptedKey, nil)
-		if err != nil || len(cek) != cekLen(enc) {
-			return nil, errJWEDecrypt
-		}
-		return cek, nil
-	case strings.HasPrefix(alg, "ECDH-ES"):
-		return ecdhESKey(key, alg, enc, header, encryptedKey)
-	}
 	if spec, ok := mlkemAlgs[alg]; ok {
 		ek, err := headerBytes(header, "ek")
 		if err != nil || ek == nil {
@@ -466,81 +469,9 @@ func unwrapCEK(key *decryptionKey, alg, enc string, header map[string]any, encry
 	return nil, errJWEDecrypt
 }
 
-// ecdhESKey is RFC 7518 4.6: Z from the header's epk and the key, then the
-// Concat KDF (SHA-256) with AlgorithmID enc (direct) or alg (key wrap).
-func ecdhESKey(key *decryptionKey, alg, enc string, header map[string]any, encryptedKey []byte) ([]byte, error) {
-	priv, err := ecdhPrivateFromJWK(key.jwk)
-	if err != nil {
-		return nil, errJWEDecrypt
-	}
-	epk, ok := header["epk"].(map[string]any)
-	if !ok || sprint(epk["kty"]) != "EC" || sprint(epk["crv"]) != key.crv {
-		return nil, errJWEDecrypt
-	}
-	curve, size, _ := ecdhCurve(key.crv)
-	x, err1 := jwkBytes(epk, "x")
-	y, err2 := jwkBytes(epk, "y")
-	if err1 != nil || err2 != nil || len(x) != size || len(y) != size {
-		return nil, errJWEDecrypt
-	}
-	pub, err := curve.NewPublicKey(append(append([]byte{0x04}, x...), y...))
-	if err != nil {
-		return nil, errJWEDecrypt
-	}
-	z, err := priv.ECDH(pub)
-	if err != nil {
-		return nil, errJWEDecrypt
-	}
-	apu, err := headerBytes(header, "apu")
-	if err != nil {
-		return nil, err
-	}
-	apv, err := headerBytes(header, "apv")
-	if err != nil {
-		return nil, err
-	}
-	algID, length := enc, cekLen(enc)
-	if alg != "ECDH-ES" {
-		algID = alg
-		length = map[string]int{"ECDH-ES+A128KW": 16, "ECDH-ES+A192KW": 24, "ECDH-ES+A256KW": 32}[alg]
-	}
-	derived := concatKDF(z, algID, apu, apv, length)
-	if alg == "ECDH-ES" {
-		if len(encryptedKey) != 0 {
-			return nil, errJWEDecrypt
-		}
-		return derived, nil
-	}
-	cek, err := aesKeyUnwrap(derived, encryptedKey)
-	if err != nil || len(cek) != cekLen(enc) {
-		return nil, errJWEDecrypt
-	}
-	return cek, nil
-}
-
 func lengthPrefixed(data []byte) []byte {
 	out := binary.BigEndian.AppendUint32(nil, uint32(len(data)))
 	return append(out, data...)
-}
-
-// concatKDF is NIST SP 800-56A's single-step KDF with SHA-256, as RFC 7518
-// 4.6.2 parameterises it.
-func concatKDF(z []byte, algID string, apu, apv []byte, length int) []byte {
-	other := lengthPrefixed([]byte(algID))
-	other = append(other, lengthPrefixed(apu)...)
-	other = append(other, lengthPrefixed(apv)...)
-	other = binary.BigEndian.AppendUint32(other, uint32(length*8))
-	var out []byte
-	for counter := uint32(1); len(out) < length; counter++ {
-		h := sha256.New()
-		var c [4]byte
-		binary.BigEndian.PutUint32(c[:], counter)
-		h.Write(c[:])
-		h.Write(z)
-		h.Write(other)
-		out = h.Sum(out)
-	}
-	return out[:length]
 }
 
 // mlkemKDFInput is X = uint32be(len(AlgorithmID)) || AlgorithmID ||
