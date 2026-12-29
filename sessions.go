@@ -4,6 +4,7 @@
 package oidc
 
 import (
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -118,6 +119,10 @@ type sessionCache struct {
 func newByteCache(store CacheStore, keys CacheKeyProvider) *sessionCache {
 	cache := &sessionCache{bytes: store, codec: cacheCodec{keys: keys}}
 	cache.cas, _ = store.(CompareAndSetter)
+	if memory, ok := store.(*MemoryCacheStore); ok {
+		// A session the bound evicts leaves the index with it.
+		memory.onEvict(cache.evicted)
+	}
 	if keys == nil {
 		cache.plain = "SetCacheStore was given no CacheKeyProvider: session cache entries are stored unencrypted; pass one (NewStaticCacheKeyProvider, or your KMS) to encrypt them"
 	}
@@ -194,12 +199,18 @@ func (c *sessionCache) save(id string, login *Login) error {
 	return c.bytes.Set(slot, data)
 }
 
+// remove deletes a session and its index entries, so a later session
+// under the same handle is never revoked for this one's subject.
 func (c *sessionCache) remove(id string) error {
 	slot, err := c.slot(id)
 	if err != nil {
 		return err
 	}
-	return c.removeSlot(slot)
+	login, _, _ := c.loadSlot(slot)
+	if err := c.removeSlot(slot); err != nil {
+		return err
+	}
+	return c.indexDrop(login, slot)
 }
 
 func (c *sessionCache) removeSlot(slot string) error {
@@ -353,6 +364,13 @@ func (c *sessionCache) indexSlots(input string) ([]string, string, string, error
 }
 
 func (c *sessionCache) indexUpdate(input string, change func([]string) []string) error {
+	if c.cas == nil {
+		// Without CompareAndSet, the read, the change and the write are
+		// one step under this process's lock, or two sign-ins at once
+		// would each write the index over the other's.
+		c.mu.Lock()
+		defer c.mu.Unlock()
+	}
 	for attempt := 0; attempt < 32; attempt++ {
 		slots, slot, version, err := c.indexSlots(input)
 		if err != nil {
@@ -379,20 +397,76 @@ func (c *sessionCache) indexUpdate(input string, change func([]string) []string)
 			}
 			continue
 		}
-		c.mu.Lock()
 		if data == nil {
 			err = c.bytes.Delete(slot)
 		} else {
 			err = c.bytes.Set(slot, data)
 		}
-		c.mu.Unlock()
 		return err
 	}
 	return errCode("session", "the session index changed too often to update")
 }
 
-// indexRemove deletes every session filed under input, and takes them out
-// of the index entry.
+// indexDrop takes sessionSlot out of the index entry of each of the
+// login's identifiers: at sign-out, when a session is overwritten, expired,
+// refused or evicted, so no index entry outlives the session it names.
+func (c *sessionCache) indexDrop(login *Login, sessionSlot string, except ...string) error {
+	if !c.indexed() || login == nil {
+		return nil
+	}
+	var first error
+	for _, input := range indexInputs(login) {
+		if containsString(except, input) {
+			continue
+		}
+		err := c.indexUpdate(input, func(slots []string) []string {
+			kept := []string{}
+			for _, slot := range slots {
+				if slot != sessionSlot {
+					kept = append(kept, slot)
+				}
+			}
+			return kept
+		})
+		if err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
+}
+
+// evicted is told by a MemoryCacheStore of a session its bound evicted.
+func (c *sessionCache) evicted(slot string, value []byte) {
+	if !strings.HasPrefix(slot, sessionNamespace+"/") {
+		return
+	}
+	var login Login
+	if c.codec.open(sessionNamespace, slot, value, &login) != nil {
+		return
+	}
+	_ = c.indexDrop(&login, slot)
+}
+
+// dropSession deletes a session over the version read and, if it was
+// deleted, takes it out of the index.
+func (c *sessionCache) dropSession(slot, version string, login *Login) (bool, error) {
+	gone, err := c.swapSlot(slot, version, nil)
+	if err != nil || !gone {
+		return gone, err
+	}
+	return true, c.indexDrop(login, slot)
+}
+
+// errRevokeUnread is a session filed under the subject that this process
+// could not open (a key it does not hold, or a provider that failed): it is
+// kept, and left in the index for a process that can.
+var errRevokeUnread = errors.New("a session filed under the subject could not be read here and was kept")
+
+// indexRemove deletes every session filed under input that still belongs
+// to it, and takes them out of the index entry. Each session is opened and
+// checked first: an index entry can be stale (the session it named was
+// signed out, and its handle used again by someone else), and a stale entry
+// must never remove another person's session.
 func (c *sessionCache) indexRemove(input string) (int, error) {
 	if !c.indexed() {
 		return 0, nil
@@ -401,31 +475,69 @@ func (c *sessionCache) indexRemove(input string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	removed := 0
-	for _, slot := range slots {
-		if data, _, err := c.bytes.Get(slot); err == nil && data != nil {
-			removed++
-		}
-		if err := c.bytes.Delete(slot); err != nil {
-			return removed, err
-		}
-	}
 	if len(slots) == 0 {
 		return 0, nil
 	}
-	gone := map[string]bool{}
+	removed := 0
+	var problem error
+	settled := map[string]bool{}
 	for _, slot := range slots {
-		gone[slot] = true
-	}
-	return removed, c.indexUpdate(input, func(current []string) []string {
-		kept := []string{}
-		for _, slot := range current {
-			if !gone[slot] {
-				kept = append(kept, slot)
+		for attempt := 0; attempt < 8; attempt++ {
+			data, version, err := c.bytes.Get(slot)
+			if err != nil {
+				problem = err
+				break
 			}
+			if data == nil {
+				settled[slot] = true
+				break
+			}
+			var login Login
+			openErr := c.codec.open(sessionNamespace, slot, data, &login)
+			if openErr == errCacheEntry {
+				_, _ = c.swapSlot(slot, version, nil)
+				settled[slot] = true
+				break
+			}
+			if openErr != nil {
+				problem = errRevokeUnread
+				break
+			}
+			if !containsString(indexInputs(&login), input) {
+				// Stale: the slot now holds a session of someone else.
+				settled[slot] = true
+				break
+			}
+			gone, err := c.swapSlot(slot, version, nil)
+			if err != nil {
+				problem = err
+				break
+			}
+			if gone {
+				removed++
+				settled[slot] = true
+				if err := c.indexDrop(&login, slot, input); err != nil && problem == nil {
+					problem = err
+				}
+				break
+			}
+			// Written meanwhile: read it again.
 		}
-		return kept
-	})
+	}
+	if len(settled) > 0 {
+		if err := c.indexUpdate(input, func(current []string) []string {
+			kept := []string{}
+			for _, slot := range current {
+				if !settled[slot] {
+					kept = append(kept, slot)
+				}
+			}
+			return kept
+		}); err != nil && problem == nil {
+			problem = err
+		}
+	}
+	return removed, problem
 }
 
 type sessionLock struct {
@@ -565,13 +677,25 @@ func (rp *RelyingParty) CompleteSession(query map[string]string, txn *Transactio
 	now := nowSec()
 	login.CreatedAt, login.LastUsedAt = now, now
 	cache := rp.sessionCache()
+	slot, err := cache.slot(sessionID)
+	if err != nil {
+		return nil, errCause("session", "the session store refused the sign-in: "+err.Error(), err)
+	}
+	// A handle used again replaces the session it held; that session's
+	// index entries go, so they cannot later name this one.
+	previous, _, _ := cache.loadSlot(slot)
 	if err := cache.save(sessionID, login); err != nil {
 		return nil, errCause("session", "the session store refused the sign-in: "+err.Error(), err)
 	}
-	if slot, err := cache.slot(sessionID); err == nil {
-		if err := cache.indexAdd(login, slot); err != nil {
-			rp.logger().Warn("oidc: the session was kept, and its revocation index was not updated: " + err.Error())
-		}
+	if err := cache.indexAdd(login, slot); err != nil {
+		// A session the index does not name could never be revoked by a
+		// Shared Signals event: the sign-in fails instead.
+		_ = cache.removeSlot(slot)
+		_ = cache.indexDrop(login, slot)
+		return nil, errCause("session", "the session's revocation index could not be updated: "+err.Error(), err)
+	}
+	if previous != nil {
+		_ = cache.indexDrop(previous, slot, indexInputs(login)...)
 	}
 	return login, nil
 }
@@ -593,7 +717,9 @@ func (rp *RelyingParty) readSession(cache *sessionCache, sessionID string) (*Log
 		login.LastUsedAt = 0
 	}
 	if (absolute > 0 && now-login.CreatedAt > absolute) || (idle > 0 && login.LastUsedAt > 0 && now-login.LastUsedAt > idle) {
-		_, _ = cache.swap(sessionID, version, nil)
+		if slot, err := cache.slot(sessionID); err == nil {
+			_, _ = cache.dropSession(slot, version, login)
+		}
 		return nil, "", nil
 	}
 	if now-login.LastUsedAt >= lastUsedEvery {
@@ -634,25 +760,38 @@ func (rp *RelyingParty) SessionAccessToken(sessionID string) (Access, error) {
 		if !login.HasExpires || login.ExpiresAt-nowSec() > SessionRefreshMargin {
 			return accessOfLogin(login), nil
 		}
+		slot, err := cache.slot(sessionID)
+		if err != nil {
+			return Access{}, errCause("session", "the session store could not be read: "+err.Error(), err)
+		}
 		if login.RefreshToken == "" {
-			_, _ = cache.swap(sessionID, version, nil)
+			_, _ = cache.dropSession(slot, version, login)
 			return Access{}, errCode("session", "the session's access token has expired, and there is no refresh token")
 		}
 		spent := login.RefreshToken
 		refreshed, err := rp.Refresh(spent, "", login)
 		if err != nil {
-			if oe, ok := err.(*OidcError); ok && oe.OAuthError == "invalid_grant" && attempt == 0 {
+			oe, isOAuth := err.(*OidcError)
+			invalidGrant := isOAuth && oe.OAuthError == "invalid_grant"
+			if invalidGrant && attempt == 0 {
 				if current, currentVersion := rotatedElsewhere(cache, sessionID, spent); current != nil {
 					// Another process rotated it first: use what it wrote.
 					login, version = current, currentVersion
 					continue
 				}
 			}
-			_, _ = cache.swap(sessionID, version, nil)
 			refusal := errCause("session", "the session's refresh was refused: "+err.Error(), err)
-			if oe, ok := err.(*OidcError); ok {
+			if isOAuth {
 				refusal.OAuthError = oe.OAuthError
 			}
+			if invalidGrant {
+				// The provider refused the refresh token itself, and no
+				// other process holds a newer one: the session is over.
+				_, _ = cache.dropSession(slot, version, login)
+			}
+			// Anything else (the network, a server error, a refusal that
+			// is not about this grant) leaves the session as it was, for
+			// the next call to try again.
 			return Access{}, refusal
 		}
 		refreshed.Session = sessionID

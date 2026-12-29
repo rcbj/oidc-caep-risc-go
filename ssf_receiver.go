@@ -781,7 +781,15 @@ func (r *SignalsReceiver) revokeCached(eventType string, subject map[string]stri
 	if r.cache == nil || !containsString(CacheRevocationEvents, eventType) {
 		return
 	}
-	if _, err := r.cache.RevokeCachedSessions(subject["idpSession"], subject["person"], subject["email"], eventType == Event["sessionRevoked"]); err != nil {
+	// Only session-revoked names one provider session; every other event
+	// (account disabled, credential compromise, ...) is about the person,
+	// so all of their sessions go even when the subject also names a sid.
+	sid, sub, email := subject["idpSession"], subject["person"], subject["email"]
+	onlySession := eventType == Event["sessionRevoked"]
+	if !onlySession && (sub != "" || email != "") {
+		sid = ""
+	}
+	if _, err := r.cache.RevokeCachedSessions(sid, sub, email, onlySession); err != nil {
 		r.log.Warn("ssf: the session cache entries of an event's subject were not all removed: " + err.Error())
 	}
 }
@@ -1031,7 +1039,15 @@ func (r *SignalsReceiver) subjectGone(session map[string]any) {
 	if key == "" || !r.added[key] {
 		return
 	}
-	for _, other := range r.index.Live() {
+	// Another live session still names this subject: look among the
+	// sessions filed under it, not through the whole index.
+	person, email := "", ""
+	if subject["format"] == "iss_sub" {
+		person = sprint(subject["sub"])
+	} else {
+		email = sprint(subject["email"])
+	}
+	for _, other := range r.index.sessionsNaming(person, email) {
 		still := r.subjectOfSession(other)
 		if still != nil && subjectKey(still) == key {
 			return

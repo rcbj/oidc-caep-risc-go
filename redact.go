@@ -85,7 +85,10 @@ func (t tokenResponse) GoString() string { return t.String() }
 func (t tokenResponse) Format(f fmt.State, _ rune) { writeRedacted(f, t.String()) }
 
 // The relying party holds the client secret and private keys in its
-// configuration; it prints as its client id and issuer only.
+// configuration; it prints as its client id and issuer only. It is used by
+// pointer: a RelyingParty holds locks, so printing one by value copies them,
+// which go vet's copylocks check reports at the caller, and value receivers
+// here would make every print of the pointer copy them too.
 func (rp *RelyingParty) String() string {
 	if rp == nil {
 		return "oidc.RelyingParty(nil)"

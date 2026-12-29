@@ -8,6 +8,9 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"runtime"
 	"strings"
 	"sync"
@@ -298,7 +301,8 @@ func TestTokenCacheSharedSignalsRemoveExactlyTheirSessions(t *testing.T) {
 		id, user string
 		on       int
 	}
-	sessions := []session{{"a1", "alice", 1}, {"a2", "alice", 2}, {"b1", "bob", 1}, {"c1", "carol", 2}}
+	// Alice has two provider sessions, sid-alice and sid-alice-2.
+	sessions := []session{{"a1", "alice", 1}, {"a2", "alice|sid-alice-2", 2}, {"b1", "bob", 1}, {"c1", "carol", 2}}
 	cases := []struct {
 		event string
 		subID func(iss string) map[string]any
@@ -306,6 +310,14 @@ func TestTokenCacheSharedSignalsRemoveExactlyTheirSessions(t *testing.T) {
 	}{
 		{Event["sessionRevoked"], func(iss string) map[string]any {
 			return map[string]any{"format": "complex", "user": map[string]any{"format": "iss_sub", "iss": iss, "sub": "alice"}, "session": map[string]any{"format": "opaque", "id": "sid-alice"}}
+		}, []string{"a1"}},
+		// Every event but session-revoked is about the person: a complex
+		// subject that also names one session still ends all of them.
+		{Event["accountDisabled"], func(iss string) map[string]any {
+			return map[string]any{"format": "complex", "user": map[string]any{"format": "iss_sub", "iss": iss, "sub": "alice"}, "session": map[string]any{"format": "opaque", "id": "sid-alice"}}
+		}, []string{"a1", "a2"}},
+		{Event["credentialCompromise"], func(iss string) map[string]any {
+			return map[string]any{"format": "complex", "user": map[string]any{"format": "iss_sub", "iss": iss, "sub": "alice"}, "session": map[string]any{"format": "opaque", "id": "sid-alice-2"}}
 		}, []string{"a1", "a2"}},
 		{Event["sessionRevoked"], func(iss string) map[string]any {
 			return map[string]any{"format": "complex", "user": map[string]any{"format": "iss_sub", "iss": iss, "sub": "alice"}, "session": map[string]any{"format": "opaque", "id": "sid-nobody"}}
@@ -749,5 +761,286 @@ func TestTokenCacheRefreshDoesNotOverwriteASignInAfterRevocation(t *testing.T) {
 	_ = store.Set("x", []byte("2"))
 	if ok, _ := store.CompareAndSet("x", v, []byte("3")); ok {
 		t.Fatal("a version from before a delete matched the slot written after it")
+	}
+}
+
+// An index entry that outlives its session never removes the next person
+// to hold that handle: sign-out takes the session out of the index, and a
+// revocation opens each session and checks it is still the subject's.
+func TestTokenCacheStaleIndexNeverRemovesAnotherPerson(t *testing.T) {
+	pair := twoProcesses(t)
+	signInAs(t, pair.one, "alice", "S")
+	if err := pair.one.RemoveSession("S"); err != nil {
+		t.Fatal(err)
+	}
+	signInAs(t, pair.two, "bob", "S")
+	if removed, err := pair.one.RevokeCachedSessions("", "alice", "", false); err != nil || removed != 0 {
+		t.Fatalf("revoking alice removed %d (%v)", removed, err)
+	}
+	if held, _ := pair.two.Session("S"); held == nil || held.Subject != "bob" {
+		t.Fatal("bob's session went with alice's revocation")
+	}
+	// Overwriting a handle by a new sign-in drops the old person's entries.
+	signInAs(t, pair.one, "carol", "T")
+	signInAs(t, pair.two, "dave", "T")
+	if removed, _ := pair.one.RevokeCachedSessions("sid-carol", "carol", "carol@example.com", false); removed != 0 {
+		t.Fatal("carol's revocation removed dave's session")
+	}
+	// An index entry left behind by a write that bypassed the index (an
+	// application writing the store itself) is checked, and skipped.
+	cache := pair.one.sessionCache()
+	signInAs(t, pair.one, "erin", "U")
+	slot, _ := cache.slot("U")
+	if err := cache.save("U", &Login{Subject: "frank", AccessToken: "f"}); err != nil {
+		t.Fatal(err)
+	}
+	if removed, err := pair.one.RevokeCachedSessions("", "erin", "", false); err != nil || removed != 0 {
+		t.Fatalf("a stale entry removed %d (%v)", removed, err)
+	}
+	if held, _, _ := cache.loadSlot(slot); held == nil || held.Subject != "frank" {
+		t.Fatal("a stale index entry removed another person's session")
+	}
+	if slots, _, _, _ := cache.indexSlots("sub\x00erin"); len(slots) != 0 {
+		t.Fatal("the stale entry was left in the index")
+	}
+}
+
+// The bound counts sessions only. Index slots are not counted and never
+// evicted while they name a session; a session the bound evicts leaves the
+// index with it, so every session held can still be revoked.
+func TestTokenCacheBoundCountsSessionsOnly(t *testing.T) {
+	stub := startProvider(t)
+	rp := mustCreate(t, stub.config(nil))
+	store := NewMemoryCacheStore(3)
+	rp.SetCacheStore(store, staticKeys(t, map[string][]byte{"k": randomKey(t)}, "k", randomKey(t)))
+	users := []string{"u0", "u1", "u2", "u3", "u4"}
+	for i, user := range users {
+		signInAs(t, rp, user, fmt.Sprint("s", i))
+	}
+	sessionsHeld, indexHeld := 0, 0
+	store.mu.Lock()
+	for slot := range store.entries {
+		if isIndexSlot(slot) {
+			indexHeld++
+		} else {
+			sessionsHeld++
+		}
+	}
+	store.mu.Unlock()
+	if sessionsHeld != 3 || indexHeld != 9 {
+		t.Fatalf("%d sessions and %d index slots held over a bound of 3", sessionsHeld, indexHeld)
+	}
+	for i := 2; i < 5; i++ {
+		if removed, err := rp.RevokeCachedSessions("", users[i], "", false); err != nil || removed != 1 {
+			t.Fatalf("%s could not be revoked: %d %v", users[i], removed, err)
+		}
+	}
+	if store.Len() != 0 {
+		t.Fatalf("%d slots left after every session went", store.Len())
+	}
+}
+
+// noCAS is a store without CompareAndSet.
+type noCAS struct{ inner *MemoryCacheStore }
+
+func (n noCAS) Get(slot string) ([]byte, string, error) { return n.inner.Get(slot) }
+
+func (n noCAS) Set(slot string, value []byte) error { return n.inner.Set(slot, value) }
+
+func (n noCAS) Delete(slot string) error { return n.inner.Delete(slot) }
+
+// Without CompareAndSet, sign-ins at once for one person each land in the
+// index, and one revocation removes all of them.
+func TestTokenCacheIndexWithoutCAS(t *testing.T) {
+	stub := startProvider(t)
+	rp := mustCreate(t, stub.config(nil))
+	rp.SetCacheStore(noCAS{inner: NewMemoryCacheStore(0)}, staticKeys(t, map[string][]byte{"k": randomKey(t)}, "k", randomKey(t)))
+	const n = 16
+	release(n, func(i int) {
+		request, err := rp.AuthorizeOptions(AuthorizeOptions{LoginHint: "alice"})
+		if err != nil {
+			return
+		}
+		_, location := manual(t, request.URL)
+		_, _ = rp.CompleteSession(queryOf(location), request, fmt.Sprint("a", i))
+	})
+	if removed, err := rp.RevokeCachedSessions("", "alice", "", false); err != nil || removed != n {
+		t.Fatalf("removed %d of %d (%v)", removed, n, err)
+	}
+}
+
+// failingIndex refuses every write to an index slot.
+type failingIndex struct{ *MemoryCacheStore }
+
+func (f failingIndex) Set(slot string, value []byte) error {
+	if isIndexSlot(slot) {
+		return fmt.Errorf("index write refused")
+	}
+	return f.MemoryCacheStore.Set(slot, value)
+}
+
+func (f failingIndex) CompareAndSet(slot, expected string, next []byte) (bool, error) {
+	if isIndexSlot(slot) {
+		return false, fmt.Errorf("index write refused")
+	}
+	return f.MemoryCacheStore.CompareAndSet(slot, expected, next)
+}
+
+// A sign-in whose session cannot be filed in the revocation index fails,
+// and leaves no session behind that no event could end.
+func TestTokenCacheSignInFailsWhenTheIndexCannotBeWritten(t *testing.T) {
+	stub := startProvider(t)
+	rp := mustCreate(t, stub.config(nil))
+	store := NewMemoryCacheStore(0)
+	rp.SetCacheStore(failingIndex{store}, staticKeys(t, map[string][]byte{"k": randomKey(t)}, "k", randomKey(t)))
+	request, err := rp.AuthorizeOptions(AuthorizeOptions{LoginHint: "alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, location := manual(t, request.URL)
+	if _, err := rp.CompleteSession(queryOf(location), request, "a1"); err == nil {
+		t.Fatal("a sign-in the index does not name succeeded")
+	}
+	if store.Len() != 0 {
+		t.Fatalf("%d slots left by a failed sign-in", store.Len())
+	}
+}
+
+// A provider that gives a key of the wrong length is the provider's fault:
+// the read is an error and the entry is kept.
+func TestTokenCacheShortProviderKeyKeepsTheEntry(t *testing.T) {
+	store := NewMemoryCacheStore(0)
+	good, index := randomKey(t), randomKey(t)
+	cache := newByteCache(store, staticKeys(t, map[string][]byte{"k": good}, "k", index))
+	if err := cache.save("s", &Login{AccessToken: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	short := &StaticCacheKeyProvider{keys: map[string][]byte{"k": good[:16]}, current: "k", index: index}
+	broken := newByteCache(store, short)
+	if got, _, err := broken.load("s"); err == nil || got != nil {
+		t.Fatalf("a short key read as %v, %v", got, err)
+	}
+	if got, _, _ := cache.load("s"); got == nil {
+		t.Fatal("a short key deleted the entry")
+	}
+}
+
+// A refresh that fails for a reason that is not the grant (the network, a
+// server error) keeps the session for the next call; invalid_grant, with
+// no newer token in the store, ends it.
+func TestTokenCacheTransientRefreshErrorsKeepTheSession(t *testing.T) {
+	stub := startProvider(t)
+	var mode atomic.Value
+	mode.Store("")
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if r.URL.Path == "/token" && strings.Contains(string(body), "grant_type=refresh_token") {
+			switch mode.Load().(string) {
+			case "503":
+				w.WriteHeader(503)
+				return
+			case "drop":
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err == nil {
+					_ = conn.Close()
+				}
+				return
+			case "invalid_grant":
+				w.Header().Set("content-type", "application/json")
+				w.WriteHeader(400)
+				_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
+				return
+			}
+		}
+		forwardTo(w, r, stub.url+r.URL.Path, body, 0)
+	}))
+	t.Cleanup(front.Close)
+	meta := stub.metadata()
+	meta["token_endpoint"] = front.URL + "/token"
+	meta["jwks_uri"] = front.URL + "/jwks"
+	rp, err := Create(stub.config(map[string]any{"metadata": meta, "metadataUrl": nil}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	signInAs(t, rp, "alice", "a1")
+	for _, failure := range []string{"503", "drop"} {
+		expireSoon(t, rp, "a1")
+		mode.Store(failure)
+		if _, err := rp.SessionAccessToken("a1"); err == nil {
+			t.Fatalf("%s: the refresh did not fail", failure)
+		}
+		if held, _ := rp.Session("a1"); held == nil {
+			t.Fatalf("%s: a transient failure ended the session", failure)
+		}
+	}
+	mode.Store("")
+	if _, err := rp.SessionAccessToken("a1"); err != nil {
+		t.Fatalf("the session did not refresh once the provider was back: %v", err)
+	}
+	expireSoon(t, rp, "a1")
+	mode.Store("invalid_grant")
+	if _, err := rp.SessionAccessToken("a1"); err == nil {
+		t.Fatal("invalid_grant did not fail")
+	}
+	if held, _ := rp.Session("a1"); held != nil {
+		t.Fatal("invalid_grant kept the session")
+	}
+	if removed, _ := rp.RevokeCachedSessions("", "alice", "", false); removed != 0 {
+		t.Fatal("an ended session was still in the index")
+	}
+}
+
+// The receiver's own SessionIndex is sealed and keyed by HMAC, and still
+// finds, replaces and forgets sessions.
+func TestSessionIndexIsSealedAndHashed(t *testing.T) {
+	index := NewSessionIndex(0)
+	index.Add(TrackedFromLogin("local-alice", &Login{Subject: "sub-alice", Email: "Alice@Example.com", SID: "sid-alice"}, nil))
+	index.Add(TrackedFromLogin("local-bob", &Login{Subject: "sub-bob", Email: "bob@example.com", SID: "sid-bob"}, nil))
+	secrets := []string{"local-alice", "sub-alice", "alice@example.com", "Alice@Example.com", "sid-alice"}
+	for slot, entry := range index.sessions {
+		for _, secret := range secrets {
+			if strings.Contains(slot, secret) || bytes.Contains(entry.box, []byte(secret)) {
+				t.Fatalf("%q is held in the clear", secret)
+			}
+		}
+	}
+	for key := range index.lookups {
+		for _, secret := range secrets {
+			if strings.Contains(key, secret) {
+				t.Fatalf("%q is a lookup key", secret)
+			}
+		}
+	}
+	for _, verb := range []string{"%v", "%+v", "%#v", "%s"} {
+		if printed := fmt.Sprintf(verb, index); strings.Contains(printed, "alice") {
+			t.Fatalf("%s printed the index", verb)
+		}
+	}
+	if got := index.ByPerson("sub-alice"); len(got) != 1 || got[0] != "local-alice" {
+		t.Fatalf("by person: %v", got)
+	}
+	if got := index.ByEmail("ALICE@example.com"); len(got) != 1 || got[0] != "local-alice" {
+		t.Fatalf("by email: %v", got)
+	}
+	if got := index.ByIDPSession("sid-bob"); len(got) != 1 || got[0] != "local-bob" {
+		t.Fatalf("by provider session: %v", got)
+	}
+	previous := index.Add(TrackedFromLogin("local-alice", &Login{Subject: "sub-carol"}, nil))
+	if previous == nil || previous["person"] != "sub-alice" {
+		t.Fatalf("the replaced session came back as %v", previous)
+	}
+	if len(index.ByPerson("sub-alice")) != 0 || len(index.ByIDPSession("sid-alice")) != 0 || len(index.ByPerson("sub-carol")) != 1 {
+		t.Fatal("a replaced session is still filed under its old subject")
+	}
+	if gone := index.Remove("local-bob"); gone == nil || gone["email"] != "bob@example.com" {
+		t.Fatalf("the removed session came back as %v", gone)
+	}
+	if len(index.ByEmail("bob@example.com")) != 0 || len(index.Live()) != 1 {
+		t.Fatal("a removed session is still found")
+	}
+	past := nowSec() - 60
+	index.Add(TrackedFromLogin("local-dave", &Login{Subject: "sub-dave"}, &past))
+	if len(index.ByPerson("sub-dave")) != 0 || len(index.Live()) != 1 {
+		t.Fatal("an expired session was found")
 	}
 }

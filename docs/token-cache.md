@@ -67,17 +67,22 @@ No KMS or store SDK is a dependency of the library: an application that wants on
 
 **Several processes.** Give every process the same keys and index key, and the same store.
 
+**The `CompareAndSet` contract.** The versions are the whole of the guarantee, so a store's versions must be non-empty whenever the slot is held (`""` means absent and nothing else), and must never be reused for a slot, not even after the slot is deleted and written again. A per-key counter that starts again at 1 when the key is re-created (a Redis `INCR` on a key deleted with the session, for example) gives ABA: a refresh that read version 1 before a sign-out would write over the next person's sign-in, which is version 1 again. Use a random value per write, or a counter that outlives the key (a store-wide sequence, a row version that is never reset).
+
+**Bounding a store.** The store holds two kinds of slot: sessions (`oidc-session/…`) and the revocation index (`oidc-index/…`). A store that bounds itself should count and evict sessions only, and never drop an index slot while a session it names is held, or that session can no longer be revoked by a Shared Signals event.
+
 **Upgrading changes slot keys.** An application `SessionStore` used to be keyed by the session identifier itself; it is now keyed by a hash of it, and moving to `SetCacheStore` or changing the index key changes the slots again. Existing sessions in a persistent store sign in once more after the upgrade. Entries written before the upgrade carry no lifetimes; theirs start at the first read.
 
 ## Lifetimes
 
-Each entry carries `CreatedAt` and `LastUsedAt` (`Login` fields). At every read an entry past `sessionAbsoluteLifetimeSec` since it was created, or not read for `sessionIdleTimeoutSec`, is deleted and reported as no session. There are no timers: the check is at the read. `LastUsedAt` is written back at most once a minute, by compare-and-set, so reads stay cheap. The built-in memory store keeps its size bound (100 000 slots by default, `NewMemoryCacheStore(n)`), applied at the insert: the oldest slot goes, found from plaintext insertion metadata in amortised O(1), nothing decrypted. Its versions never repeat, even after a slot is deleted and written again, so a refresh that read an entry later revoked and signed in again never writes over the new sign-in. The random key of a `MemorySessionStore` belongs to the store: relying parties given the same store share it.
+Each entry carries `CreatedAt` and `LastUsedAt` (`Login` fields). At every read an entry past `sessionAbsoluteLifetimeSec` since it was created, or not read for `sessionIdleTimeoutSec`, is deleted and reported as no session. There are no timers: the check is at the read. `LastUsedAt` is written back at most once a minute, by compare-and-set, so reads stay cheap. The built-in memory store keeps its size bound (100 000 sessions by default, `NewMemoryCacheStore(n)`), applied at the insert: the oldest session goes, found from plaintext insertion metadata in amortised O(1), nothing decrypted, and the index entries that name it go with it. Index slots are neither counted nor evicted; each goes when the last session it names goes. Its versions never repeat, even after a slot is deleted and written again, so a refresh that read an entry later revoked and signed in again never writes over the new sign-in. The random key of a `MemorySessionStore` belongs to the store: relying parties given the same store share it.
 
 ## Refresh
 
 * In one process, one refresh per session runs at a time; callers that arrive meanwhile wait and get its result.
 * The refreshed tokens are written by compare-and-set against the version the refresh started from, so a session signed out or revoked meanwhile, by any process, is never written back. A last-use write by another process is written over; a rotation by another process is kept.
 * If the provider answers `invalid_grant` for the refresh token just sent, the store is re-read (a few times over a fraction of a second): if another process has already rotated the token, its tokens are used; otherwise the entry is deleted and the session is signed out.
+* Any other failure (the network, a server error, an OAuth error that is not `invalid_grant`) is returned and the session is kept as it was, for the next call to try again.
 * An application `CacheStore` without `CompareAndSet`, and an application `SessionStore`, get read-check-write under this process's lock instead. Another process can interleave with that; implement `CompareAndSet` for a shared store.
 
 ## Revocation on Shared Signals events
@@ -87,10 +92,17 @@ Once the receiver is given the relying party (`ReceiverOptions{Client: rp}`, or 
 | Event | Entries removed |
 |---|---|
 | CAEP `session-revoked` | the provider session's (`sid`) when the subject names one; otherwise every session of the subject |
+| Any other event below whose subject names a `sid` as well as the person (a `complex` subject) | every session of the person: only `session-revoked` is narrowed to one provider session |
 | CAEP `credential-change`, `token-claims-change` | every session of the subject (the next `SessionAccessToken` signs in again) |
 | RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise`, `identifier-changed` | every session of the subject |
 
-A subject is matched by `sub` (an `iss_sub` from this provider), else by email address. `CacheRevocationEvents` lists them. `identifier-changed` is not in `DefaultEventsRequested`; name it in `EventsRequested` to receive it. What the receiver already did (ending local sessions on `EndOn`, `onEndSessions`, handlers) is unchanged. `rp.RevokeCachedSessions(sid, sub, email, onlySession)` does the same for an application that receives events another way. The index behind it lives in the store (`oidc-index` slots, encrypted like the entries); an application `SessionStore` has none, so with one only the receiver's own `SessionIndex` (this process's sessions) applies.
+A subject is matched by `sub` (an `iss_sub` from this provider), else by email address. Before a session is removed it is opened and checked to still belong to the subject, so an index entry that outlived its session (the handle signed out and used again by someone else) never removes another person's session. A session leaves the index when it is signed out, replaced under its handle, expired, refused at refresh or evicted. A sign-in whose session cannot be filed in the index fails, and the session is not kept, because nothing could revoke it. `CacheRevocationEvents` lists them. `identifier-changed` is not in `DefaultEventsRequested`; name it in `EventsRequested` to receive it. What the receiver already did (ending local sessions on `EndOn`, `onEndSessions`, handlers) is unchanged. `rp.RevokeCachedSessions(sid, sub, email, onlySession)` does the same for an application that receives events another way. The index behind it lives in the store (`oidc-index` slots, encrypted like the entries); an application `SessionStore` has none, so with one only the receiver's own `SessionIndex` (this process's sessions) applies. That `SessionIndex` is held sealed in memory as well, under random keys of its own, and its table and lookups are keyed by HMAC; a session it hands back is its JSON form (numbers as `float64`, `expires_at` as Unix seconds).
+
+## Upgrade effects
+
+* **The built-in memory store is bounded.** Before this release it had no bound; it now holds at most 100 000 sessions (`NewMemoryCacheStore(n)` for another bound, used through `SetCacheStore`). Past the bound the oldest session is evicted and that user signs in again. Index slots do not count against it.
+* **Applications already passing `ReceiverOptions.Client` start removing cached tokens.** A receiver given the relying party as `Client` now also removes, through the store, the cached sessions of every event in `CacheRevocationEvents`, including CAEP `credential-change` and `token-claims-change`, after which the next `SessionAccessToken` for that person signs in again. To keep the receiver from touching the cache, do not give it the relying party, or remove those events from `EventsRequested`.
+* **Lifetimes.** Sessions now end 24 hours after their last use and 30 days after the sign-in (see *Lifetimes*); entries written before the upgrade start theirs at the first read.
 
 ## Redaction
 

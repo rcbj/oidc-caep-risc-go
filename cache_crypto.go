@@ -277,7 +277,9 @@ func (c cacheCodec) open(namespace, slot string, data []byte, into any) error {
 	}
 	aead, err := gcmFor(key)
 	if err != nil {
-		return errCacheEntry
+		// The provider gave a key that is not an AES-256 key: its fault,
+		// not the entry's, so the entry is kept.
+		return errCacheKeyUnavailable
 	}
 	nonce, err1 := base64.RawURLEncoding.DecodeString(env.Nonce)
 	ct, err2 := base64.RawURLEncoding.DecodeString(env.CT)

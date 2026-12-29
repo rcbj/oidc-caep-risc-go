@@ -547,6 +547,11 @@ func (s *providerStub) serve(w http.ResponseWriter, r *http.Request) {
 		// A login_hint signs that user in, so several users can sign in at once.
 		if hint := params.Get("login_hint"); hint != "" {
 			row["sub"], row["email"], row["sid"] = hint, hint+"@example.com", "sid-"+hint
+			// "user|sid" signs that user in under a provider session of
+			// its own, for a person with several sessions.
+			if i := strings.Index(hint, "|"); i >= 0 {
+				row["sub"], row["email"], row["sid"] = hint[:i], hint[:i]+"@example.com", hint[i+1:]
+			}
 		}
 		buf := make([]byte, 16)
 		_, _ = rand.Read(buf)
