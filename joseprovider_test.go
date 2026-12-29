@@ -63,6 +63,11 @@ func joseVectors(t *testing.T) []joseVector {
 			t.Fatalf("%s: %v", entry.File, err)
 		}
 		v.file = entry.File
+		if _, ok := jwsProviders[v.Alg]; !ok {
+			// Not a provider row (HMAC is a caller's own, where it takes
+			// one at all); the caller's own tests cover it.
+			continue
+		}
 		out = append(out, v)
 	}
 	if len(out) < 100 {
