@@ -7,6 +7,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -114,6 +115,15 @@ type sessionCache struct {
 	// mu serialises, without CompareAndSet, the read-check-write of an
 	// entry in this process.
 	mu sync.Mutex
+	// memory is the store when it is a MemoryCacheStore; unlisten removes
+	// this cache's eviction listener from it.
+	memory   *MemoryCacheStore
+	unlisten func()
+	// lifetimes are the relying party's, for the expiry the memory store
+	// evicts by first; unset notes none.
+	lifetimes atomic.Pointer[func() (float64, float64)]
+	// sweeping is set while one index sweep runs.
+	sweeping atomic.Bool
 }
 
 func newByteCache(store CacheStore, keys CacheKeyProvider) *sessionCache {
@@ -121,7 +131,8 @@ func newByteCache(store CacheStore, keys CacheKeyProvider) *sessionCache {
 	cache.cas, _ = store.(CompareAndSetter)
 	if memory, ok := store.(*MemoryCacheStore); ok {
 		// A session the bound evicts leaves the index with it.
-		memory.onEvict(cache.evicted)
+		cache.memory = memory
+		cache.unlisten = memory.onEvict(cache.evicted)
 	}
 	if keys == nil {
 		cache.plain = "SetCacheStore was given no CacheKeyProvider: session cache entries are stored unencrypted; pass one (NewStaticCacheKeyProvider, or your KMS) to encrypt them"
@@ -196,7 +207,32 @@ func (c *sessionCache) save(id string, login *Login) error {
 	if err != nil {
 		return err
 	}
-	return c.bytes.Set(slot, data)
+	if err := c.bytes.Set(slot, data); err != nil {
+		return err
+	}
+	c.noteExpiry(slot, login)
+	return nil
+}
+
+func (c *sessionCache) setLifetimes(fn func() (float64, float64)) {
+	c.lifetimes.Store(&fn)
+}
+
+// noteExpiry tells the memory store when a session it now holds expires.
+func (c *sessionCache) noteExpiry(slot string, login *Login) {
+	lifetimes := c.lifetimes.Load()
+	if c.memory == nil || lifetimes == nil || login == nil {
+		return
+	}
+	idle, absolute := (*lifetimes)()
+	at := 0.0
+	if absolute > 0 && login.CreatedAt > 0 {
+		at = login.CreatedAt + absolute
+	}
+	if idle > 0 && login.LastUsedAt > 0 && (at == 0 || login.LastUsedAt+idle < at) {
+		at = login.LastUsedAt + idle
+	}
+	c.memory.noteExpiry(slot, at)
 }
 
 // remove deletes a session and its index entries, so a later session
@@ -241,7 +277,11 @@ func (c *sessionCache) swapSlot(slot, version string, next *Login) (bool, error)
 			}
 			data = sealed
 		}
-		return c.cas.CompareAndSet(slot, version, data)
+		wrote, err := c.cas.CompareAndSet(slot, version, data)
+		if wrote && next != nil {
+			c.noteExpiry(slot, next)
+		}
+		return wrote, err
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -277,7 +317,11 @@ func (c *sessionCache) swapSlot(slot, version string, next *Login) (bool, error)
 	if err != nil {
 		return false, err
 	}
-	return true, c.bytes.Set(slot, data)
+	if err := c.bytes.Set(slot, data); err != nil {
+		return false, err
+	}
+	c.noteExpiry(slot, next)
+	return true, nil
 }
 
 // The secondary indexes: subject, provider session (sid) and address, each
@@ -314,20 +358,30 @@ func (c *sessionCache) indexAdd(login *Login, sessionSlot string) error {
 	}
 	for _, input := range indexInputs(login) {
 		if err := c.indexUpdate(input, func(slots []string) []string {
+			// Slots are not pruned here: the index is written before its
+			// session, so a slot whose session is absent may be a sign-in
+			// in flight. Only at the cap are absent ones dropped, oldest
+			// first; a live session is never trimmed.
 			kept := []string{}
 			for _, slot := range slots {
-				if slot == sessionSlot {
-					continue
-				}
-				if data, _, err := c.bytes.Get(slot); err == nil && data != nil {
+				if slot != sessionSlot {
 					kept = append(kept, slot)
 				}
 			}
-			kept = append(kept, sessionSlot)
-			if len(kept) > maxIndexedSessions {
-				kept = kept[len(kept)-maxIndexedSessions:]
+			if len(kept) >= maxIndexedSessions {
+				live := []string{}
+				for i, slot := range kept {
+					if len(kept)-i+len(live) < maxIndexedSessions {
+						live = append(live, kept[i:]...)
+						break
+					}
+					if data, _, err := c.bytes.Get(slot); err != nil || data != nil {
+						live = append(live, slot)
+					}
+				}
+				kept = live
 			}
-			return kept
+			return append(kept, sessionSlot)
 		}); err != nil {
 			return err
 		}
@@ -447,6 +501,69 @@ func (c *sessionCache) evicted(slot string, value []byte) {
 	_ = c.indexDrop(&login, slot)
 }
 
+// sweepIndex is the memory store's backstop. An index slot can outlive
+// every session it names (an evicted value that did not open, an index
+// update that failed, a tampered entry, a sign-out that could not read
+// the session); once index slots pass indexBackstop per session allowed,
+// the slots naming only sessions that are gone are dropped, and the
+// others rewritten without them. One sweep runs at a time; it costs one
+// pass, and the bound it restores is at least max orphans away from the
+// next one.
+func (c *sessionCache) sweepIndex() {
+	if c.memory == nil || !c.memory.indexOverBackstop() || !c.sweeping.CompareAndSwap(false, true) {
+		return
+	}
+	defer c.sweeping.Store(false)
+	for _, slot := range c.memory.indexSlotList() {
+		data, version, err := c.bytes.Get(slot)
+		if err != nil || data == nil {
+			continue
+		}
+		var entry indexEntry
+		switch c.codec.open(indexNamespace, slot, data, &entry) {
+		case nil:
+		case errCacheEntry:
+			_, _ = c.memory.CompareAndSet(slot, version, nil)
+			continue
+		default:
+			continue
+		}
+		kept := []string{}
+		for _, session := range entry.Slots {
+			if held, _, err := c.bytes.Get(session); err != nil || held != nil {
+				kept = append(kept, session)
+			}
+		}
+		if len(kept) == len(entry.Slots) {
+			continue
+		}
+		var next []byte
+		if len(kept) > 0 {
+			if next, err = c.codec.seal(indexNamespace, slot, indexEntry{Slots: kept}); err != nil {
+				continue
+			}
+		}
+		_, _ = c.memory.CompareAndSet(slot, version, next)
+	}
+}
+
+// indexNames says whether every index entry of the login names slot.
+func (c *sessionCache) indexNames(login *Login, slot string) (bool, error) {
+	if !c.indexed() {
+		return true, nil
+	}
+	for _, input := range indexInputs(login) {
+		slots, _, _, err := c.indexSlots(input)
+		if err != nil {
+			return false, err
+		}
+		if !containsString(slots, slot) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 // dropSession deletes a session over the version read and, if it was
 // deleted, takes it out of the index.
 func (c *sessionCache) dropSession(slot, version string, login *Login) (bool, error) {
@@ -536,6 +653,29 @@ func (c *sessionCache) indexRemove(input string) (int, error) {
 		}); err != nil && problem == nil {
 			problem = err
 		}
+		// A sign-in writes the index, then its session, then checks the
+		// index still names it. One that saved and checked between this
+		// revocation's read and its index write above has just been taken
+		// out of the index: each slot taken out is read again, and put
+		// back if it now holds a session of this subject.
+		for slot := range settled {
+			data, _, err := c.bytes.Get(slot)
+			if err != nil || data == nil {
+				continue
+			}
+			var login Login
+			if c.codec.open(sessionNamespace, slot, data, &login) != nil || !containsString(indexInputs(&login), input) {
+				continue
+			}
+			if err := c.indexUpdate(input, func(current []string) []string {
+				if containsString(current, slot) {
+					return current
+				}
+				return append(current, slot)
+			}); err != nil && problem == nil {
+				problem = err
+			}
+		}
 	}
 	return removed, problem
 }
@@ -559,10 +699,8 @@ func (rp *RelyingParty) SetSessionStore(store SessionStore) {
 	} else {
 		cache = newLegacyCache(store)
 	}
-	rp.mu.Lock()
-	rp.store = store
-	rp.cache = cache
-	rp.mu.Unlock()
+	cache.setLifetimes(rp.lifetimes)
+	rp.replaceCache(store, cache)
 	rp.warnPlain(cache)
 }
 
@@ -578,11 +716,23 @@ func (rp *RelyingParty) SetCacheStore(store CacheStore, keys CacheKeyProvider) {
 		return
 	}
 	cache := newByteCache(store, keys)
+	cache.setLifetimes(rp.lifetimes)
+	rp.replaceCache(cacheSessionStore{cache: cache}, cache)
+	rp.warnPlain(cache)
+}
+
+// replaceCache installs a store. A cache SetCacheStore made is this relying
+// party's alone, so when it is replaced its eviction listener is removed
+// from its store; a MemorySessionStore's is shared and stays.
+func (rp *RelyingParty) replaceCache(store SessionStore, cache *sessionCache) {
 	rp.mu.Lock()
-	rp.store = cacheSessionStore{cache: cache}
+	previous, own := rp.store.(cacheSessionStore)
+	rp.store = store
 	rp.cache = cache
 	rp.mu.Unlock()
-	rp.warnPlain(cache)
+	if own && previous.cache != cache && previous.cache.unlisten != nil {
+		previous.cache.unlisten()
+	}
 }
 
 // SetLogger replaces where the relying party's warnings go (the default
@@ -684,20 +834,59 @@ func (rp *RelyingParty) CompleteSession(query map[string]string, txn *Transactio
 	// A handle used again replaces the session it held; that session's
 	// index entries go, so they cannot later name this one.
 	previous, _, _ := cache.loadSlot(slot)
-	if err := cache.save(sessionID, login); err != nil {
-		return nil, errCause("session", "the session store refused the sign-in: "+err.Error(), err)
+	// The index first, then the session, then a check that the index still
+	// names it: a revocation that ran in between finds the slot empty and
+	// takes it out of the index, and the session would be one no event
+	// could end. A session the index does not name fails the sign-in.
+	filed := false
+	for attempt := 0; attempt < 3 && !filed; attempt++ {
+		if err := cache.indexAdd(login, slot); err != nil {
+			return nil, rp.failSignIn(cache, slot, login, attempt > 0, "the session's revocation index could not be updated: "+err.Error(), err)
+		}
+		if attempt == 0 {
+			if err := cache.save(sessionID, login); err != nil {
+				return nil, rp.failSignIn(cache, slot, login, false, "the session store refused the sign-in: "+err.Error(), err)
+			}
+		}
+		names, err := cache.indexNames(login, slot)
+		if err != nil {
+			return nil, rp.failSignIn(cache, slot, login, true, "the session's revocation index could not be read: "+err.Error(), err)
+		}
+		filed = names
 	}
-	if err := cache.indexAdd(login, slot); err != nil {
-		// A session the index does not name could never be revoked by a
-		// Shared Signals event: the sign-in fails instead.
-		_ = cache.removeSlot(slot)
-		_ = cache.indexDrop(login, slot)
-		return nil, errCause("session", "the session's revocation index could not be updated: "+err.Error(), err)
+	if !filed {
+		return nil, rp.failSignIn(cache, slot, login, true, "the session's revocation index kept changing", nil)
 	}
 	if previous != nil {
-		_ = cache.indexDrop(previous, slot, indexInputs(login)...)
+		if err := cache.indexDrop(previous, slot, indexInputs(login)...); err != nil {
+			rp.logger().Warn("oidc: the replaced session's revocation index entries were not all removed: " + err.Error())
+		}
 	}
+	cache.sweepIndex()
 	return login, nil
+}
+
+// failSignIn undoes a sign-in that the index could not name: the session
+// (when it was written) and the index entries are removed, and a failure
+// of that undoing is logged and reported in the error, never ignored.
+func (rp *RelyingParty) failSignIn(cache *sessionCache, slot string, login *Login, written bool, message string, cause error) error {
+	var undo []string
+	if written {
+		if err := cache.removeSlot(slot); err != nil {
+			undo = append(undo, "the session was not removed: "+err.Error())
+		}
+	}
+	if err := cache.indexDrop(login, slot); err != nil {
+		undo = append(undo, "its index entries were not removed: "+err.Error())
+	}
+	if len(undo) > 0 {
+		message += "; undoing the sign-in failed: " + strings.Join(undo, "; ")
+		rp.logger().Warn("oidc: a failed sign-in was not fully undone: " + strings.Join(undo, "; "))
+	}
+	if cause == nil {
+		return errCode("session", message)
+	}
+	return errCause("session", message, cause)
 }
 
 // readSession is the read every caller goes through: an entry past its

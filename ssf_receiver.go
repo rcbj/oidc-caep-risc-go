@@ -93,18 +93,23 @@ type SignalsReceiver struct {
 	addedMu   sync.Mutex
 	pepStream *string
 
-	mu       sync.Mutex
-	config   map[string]any
-	stream   map[string]any
-	keys     []map[string]any
-	keysAt   float64
-	running  bool
-	ack      []string
-	errs     map[string]map[string]string
-	handlers map[string][]func(SignalEvent)
-	inflight *flight
-	stop     chan struct{}
-	done     chan struct{}
+	mu      sync.Mutex
+	config  map[string]any
+	stream  map[string]any
+	keys    []map[string]any
+	keysAt  float64
+	running bool
+	ack     []string
+	errs    map[string]map[string]string
+	// retrying holds, by jti, the cache removals of a SET that failed and
+	// is left unacknowledged for the transmitter to deliver again;
+	// localRetries the removals of SETs given up on, re-applied each poll.
+	retrying     map[string]*cacheRetry
+	localRetries []cacheRevocation
+	handlers     map[string][]func(SignalEvent)
+	inflight     *flight
+	stop         chan struct{}
+	done         chan struct{}
 }
 
 func NewSignalsReceiver(transmitter string, onEnd func([]string, SignalEvent), opts ReceiverOptions) (*SignalsReceiver, error) {
@@ -530,6 +535,7 @@ func (r *SignalsReceiver) PollOnce() (bool, error) {
 }
 
 func (r *SignalsReceiver) pollNow() (bool, error) {
+	r.reapplyLocalRetries()
 	r.mu.Lock()
 	stream := r.stream
 	ack := append([]string(nil), r.ack...)
@@ -560,6 +566,10 @@ func (r *SignalsReceiver) pollNow() (bool, error) {
 	for _, jti := range sets.order {
 		token := sets.values[jti]
 		if handleErr := r.handle(jti, token); handleErr != nil {
+			if _, later := handleErr.(*retryableSET); later {
+				// Neither acknowledged nor refused: delivered again.
+				continue
+			}
 			description := handleErr.Error()
 			r.log.Warn("ssf: SET " + jti + " refused: " + description)
 			errCodeName := "invalid_request"
@@ -705,6 +715,17 @@ func (r *SignalsReceiver) handle(jti, token string) error {
 	if !ok || len(events) == 0 {
 		return errCode("validation", "the SET carries no events")
 	}
+	r.mu.Lock()
+	pending := r.retrying[jti]
+	r.mu.Unlock()
+	if pending != nil {
+		// Delivered again after a cache removal failed: the rest of the
+		// SET (ending local sessions, the handlers) has been done; only
+		// the removals are tried again.
+		return r.retryCache(jti, pending.ops)
+	}
+	var failed []cacheRevocation
+	var failure error
 	for eventType, body := range events {
 		bodyMap, _ := asMap(body)
 		var subjectSrc map[string]any
@@ -744,17 +765,25 @@ func (r *SignalsReceiver) handle(jti, token string) error {
 				r.onEnd(event.Sessions, event)
 			}()
 			if event.Ended {
+				op := cacheRevocation{event: eventType}
 				for _, localID := range sessions {
 					r.Untrack(localID)
 					if r.client != nil {
 						if err := r.client.RemoveSession(localID); err != nil {
-							r.log.Warn("ssf: the session cache entry for an ended session was not removed: " + err.Error())
+							op.localIDs = append(op.localIDs, localID)
+							failure = err
 						}
 					}
 				}
+				if len(op.localIDs) > 0 {
+					failed = append(failed, op)
+				}
 			}
 		}
-		r.revokeCached(eventType, subject)
+		if err := r.revokeCached(eventType, subject); err != nil {
+			failed = append(failed, cacheRevocation{event: eventType, subject: subject, revoke: true})
+			failure = err
+		}
 		r.mu.Lock()
 		handlers := append([]func(SignalEvent){}, r.handlers[eventType]...)
 		star := append([]func(SignalEvent){}, r.handlers["*"]...)
@@ -770,16 +799,157 @@ func (r *SignalsReceiver) handle(jti, token string) error {
 			}(handler)
 		}
 	}
+	if len(failed) > 0 {
+		return r.cacheFailed(jti, failed, failure)
+	}
 	return nil
+}
+
+// cacheRetryLimit is how long a SET whose cache removals fail is left
+// unacknowledged, from the first failure, before it is refused and its
+// removals are kept here instead.
+const cacheRetryLimit = 15 * time.Minute
+
+// maxCacheRetries bounds both the SETs being retried and the removals kept
+// locally.
+const maxCacheRetries = 1000
+
+// cacheRevocation is one removal to make again: the cached sessions of a
+// subject, or the cache entries of local sessions already ended.
+type cacheRevocation struct {
+	event    string
+	subject  map[string]string
+	revoke   bool
+	localIDs []string
+}
+
+type cacheRetry struct {
+	first    time.Time
+	attempts int
+	ops      []cacheRevocation
+}
+
+// retryableSET is a SET to leave unacknowledged, so that the transmitter
+// delivers it again: the event was taken, and removing what it names from
+// the session cache failed (a store error, a key this process does not
+// hold, contention).
+type retryableSET struct{ cause error }
+
+func (e *retryableSET) Error() string {
+	return "the session cache could not be updated, and the SET will be taken again: " + e.cause.Error()
+}
+
+// apply makes one removal, answering what is still left to do.
+func (r *SignalsReceiver) apply(op cacheRevocation) (*cacheRevocation, error) {
+	left := cacheRevocation{event: op.event, subject: op.subject}
+	var failure error
+	for _, localID := range op.localIDs {
+		if r.client == nil {
+			break
+		}
+		if err := r.client.RemoveSession(localID); err != nil {
+			left.localIDs = append(left.localIDs, localID)
+			failure = err
+		}
+	}
+	if op.revoke {
+		if err := r.revokeCached(op.event, op.subject); err != nil {
+			left.revoke = true
+			failure = err
+		}
+	}
+	if failure == nil {
+		return nil, nil
+	}
+	return &left, failure
+}
+
+func (r *SignalsReceiver) retryCache(jti string, ops []cacheRevocation) error {
+	var failed []cacheRevocation
+	var failure error
+	for _, op := range ops {
+		if left, err := r.apply(op); err != nil {
+			failed = append(failed, *left)
+			failure = err
+		}
+	}
+	if len(failed) > 0 {
+		return r.cacheFailed(jti, failed, failure)
+	}
+	r.mu.Lock()
+	delete(r.retrying, jti)
+	r.mu.Unlock()
+	return nil
+}
+
+// cacheFailed records a failed attempt. Within cacheRetryLimit of the
+// first failure the SET is left for the transmitter to deliver again;
+// past it, the SET is refused and its removals are kept on the local
+// list, re-applied at every poll.
+func (r *SignalsReceiver) cacheFailed(jti string, ops []cacheRevocation, cause error) error {
+	r.mu.Lock()
+	if r.retrying == nil {
+		r.retrying = map[string]*cacheRetry{}
+	}
+	pending := r.retrying[jti]
+	if pending == nil {
+		pending = &cacheRetry{first: time.Now()}
+	}
+	pending.attempts++
+	pending.ops = ops
+	full := r.retrying[jti] == nil && len(r.retrying) >= maxCacheRetries
+	if !full && time.Since(pending.first) < cacheRetryLimit {
+		r.retrying[jti] = pending
+		r.mu.Unlock()
+		return &retryableSET{cause: cause}
+	}
+	delete(r.retrying, jti)
+	r.keepLocallyLocked(ops)
+	attempts := pending.attempts
+	r.mu.Unlock()
+	events := make([]string, 0, len(ops))
+	for _, op := range ops {
+		events = append(events, op.event)
+	}
+	r.log.Error(fmt.Sprintf("ssf: SET %s (%s): the session cache was not updated after %d attempts; the SET is refused and the removal is kept here and tried at every poll: %v", jti, strings.Join(events, ", "), attempts, cause))
+	return fmtErr("ssf", "the session cache could not be updated for this SET")
+}
+
+func (r *SignalsReceiver) keepLocallyLocked(ops []cacheRevocation) {
+	r.localRetries = append(r.localRetries, ops...)
+	if over := len(r.localRetries) - maxCacheRetries; over > 0 {
+		r.localRetries = append([]cacheRevocation(nil), r.localRetries[over:]...)
+	}
+}
+
+// reapplyLocalRetries tries every kept removal again, keeping what still
+// fails.
+func (r *SignalsReceiver) reapplyLocalRetries() {
+	r.mu.Lock()
+	ops := r.localRetries
+	r.localRetries = nil
+	r.mu.Unlock()
+	if len(ops) == 0 {
+		return
+	}
+	var left []cacheRevocation
+	for _, op := range ops {
+		if rest, err := r.apply(op); err != nil {
+			left = append(left, *rest)
+		}
+	}
+	r.mu.Lock()
+	r.keepLocallyLocked(left)
+	r.mu.Unlock()
 }
 
 // revokeCached removes the session cache entries an event names, through
 // the store, whether or not the event ends local sessions (endOn): a
 // credential or claims change leaves the application's own session alone,
 // and its next SessionAccessToken signs in again.
-func (r *SignalsReceiver) revokeCached(eventType string, subject map[string]string) {
+func (r *SignalsReceiver) revokeCached(eventType string, subject map[string]string) error {
 	if r.cache == nil || !containsString(CacheRevocationEvents, eventType) {
-		return
+		return nil
 	}
 	// Only session-revoked names one provider session; every other event
 	// (account disabled, credential compromise, ...) is about the person,
@@ -789,9 +959,8 @@ func (r *SignalsReceiver) revokeCached(eventType string, subject map[string]stri
 	if !onlySession && (sub != "" || email != "") {
 		sid = ""
 	}
-	if _, err := r.cache.RevokeCachedSessions(sid, sub, email, onlySession); err != nil {
-		r.log.Warn("ssf: the session cache entries of an event's subject were not all removed: " + err.Error())
-	}
+	_, err := r.cache.RevokeCachedSessions(sid, sub, email, onlySession)
+	return err
 }
 
 func overlaps(got, want []string) bool {
@@ -807,17 +976,21 @@ func (r *SignalsReceiver) sessionsFor(eventType string, subject map[string]strin
 	if eventType == Event["verification"] || eventType == Event["streamUpdated"] {
 		return []string{}
 	}
-	if subject["idpSession"] != "" {
-		found := r.index.ByIDPSession(subject["idpSession"])
-		if len(found) > 0 || eventType == Event["sessionRevoked"] {
-			return found
-		}
+	// Only session-revoked is about one provider session. Every other
+	// event (account disabled, credential compromise, ...) is about the
+	// person, so it ends all of their sessions even when the subject also
+	// names one session.
+	if eventType == Event["sessionRevoked"] && subject["idpSession"] != "" {
+		return r.index.ByIDPSession(subject["idpSession"])
 	}
 	if subject["person"] != "" {
 		return r.index.ByPerson(subject["person"])
 	}
 	if subject["email"] != "" {
 		return r.index.ByEmail(subject["email"])
+	}
+	if subject["idpSession"] != "" {
+		return r.index.ByIDPSession(subject["idpSession"])
 	}
 	return []string{}
 }

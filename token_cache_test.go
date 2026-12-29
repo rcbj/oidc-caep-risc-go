@@ -6,16 +6,19 @@ package oidc
 import (
 	"bytes"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type captureLog struct {
@@ -140,8 +143,12 @@ func TestTokenCacheEnvelopeIsBoundToItsSlot(t *testing.T) {
 	if data, _, _ := store.Get(slotB); data != nil {
 		t.Fatal("the entry that did not open was kept")
 	}
-	altered := append([]byte(nil), second...)
-	altered[len(altered)-3] ^= 1
+	// Alter a ciphertext byte, not a base64 character: the last character
+	// of an unpadded encoding can carry bits the decoder ignores.
+	ct, _ := base64.RawURLEncoding.DecodeString(e2.CT)
+	ct[len(ct)/2] ^= 1
+	e2.CT = base64.RawURLEncoding.EncodeToString(ct)
+	altered, _ := json.Marshal(e2)
 	_ = store.Set(slotA, altered)
 	if got, _, _ := cache.load("a"); got != nil {
 		t.Fatal("an altered envelope opened")
@@ -1042,5 +1049,257 @@ func TestSessionIndexIsSealedAndHashed(t *testing.T) {
 	index.Add(TrackedFromLogin("local-dave", &Login{Subject: "sub-dave"}, &past))
 	if len(index.ByPerson("sub-dave")) != 0 || len(index.Live()) != 1 {
 		t.Fatal("an expired session was found")
+	}
+}
+
+// Only session-revoked is narrowed to one provider session in the
+// receiver's own session lookup; every other event finds all of the
+// person's sessions, even when its subject also names one session.
+func TestSessionsForNarrowsOnlySessionRevoked(t *testing.T) {
+	r := &SignalsReceiver{index: NewSessionIndex(0)}
+	r.index.Add(TrackedFromLogin("a1", &Login{Subject: "alice", Email: "alice@example.com", SID: "sid-1"}, nil))
+	r.index.Add(TrackedFromLogin("a2", &Login{Subject: "alice", Email: "alice@example.com", SID: "sid-2"}, nil))
+	r.index.Add(TrackedFromLogin("b1", &Login{Subject: "bob", Email: "bob@example.com", SID: "sid-3"}, nil))
+	both := map[string]string{"person": "alice", "idpSession": "sid-1"}
+	cases := []struct {
+		event   string
+		subject map[string]string
+		want    []string
+	}{
+		{Event["sessionRevoked"], both, []string{"a1"}},
+		{Event["sessionRevoked"], map[string]string{"person": "alice", "idpSession": "sid-none"}, nil},
+		{Event["sessionRevoked"], map[string]string{"person": "alice"}, []string{"a1", "a2"}},
+		{Event["accountDisabled"], both, []string{"a1", "a2"}},
+		{Event["credentialCompromise"], both, []string{"a1", "a2"}},
+		{Event["sessionsRevoked"], both, []string{"a1", "a2"}},
+		{Event["accountPurged"], map[string]string{"email": "alice@example.com", "idpSession": "sid-2"}, []string{"a1", "a2"}},
+		{Event["accountDisabled"], map[string]string{"idpSession": "sid-3"}, []string{"b1"}},
+	}
+	for i, tc := range cases {
+		got := r.sessionsFor(tc.event, tc.subject)
+		sort.Strings(got)
+		if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+			t.Errorf("%d %s: got %v, want %v", i, tc.event, got, tc.want)
+		}
+	}
+}
+
+// downStore fails every read while down.
+type downStore struct {
+	*MemoryCacheStore
+	down atomic.Bool
+}
+
+func (d *downStore) Get(slot string) ([]byte, string, error) {
+	if d.down.Load() {
+		return nil, "", fmt.Errorf("store unavailable")
+	}
+	return d.MemoryCacheStore.Get(slot)
+}
+
+type errorLog struct {
+	mu     sync.Mutex
+	errors []string
+}
+
+func (l *errorLog) Info(string) {}
+
+func (l *errorLog) Warn(string) {}
+
+func (l *errorLog) Error(m string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.errors = append(l.errors, m)
+}
+
+// A SET whose cache removal fails is neither acknowledged nor refused, so
+// the transmitter delivers it again, and the removal is made once the store
+// is back. Past the retry limit it is refused, logged at error level, and
+// the removal is kept and made at a later poll.
+func TestTokenCacheFailedRemovalIsTakenAgain(t *testing.T) {
+	stub := startProvider(t)
+	rp := mustCreate(t, stub.config(nil))
+	store := &downStore{MemoryCacheStore: NewMemoryCacheStore(0)}
+	rp.SetCacheStore(store, staticKeys(t, map[string][]byte{"k": randomKey(t)}, "k", randomKey(t)))
+	signInAs(t, rp, "alice", "a1")
+	signInAs(t, rp, "bob", "b1")
+	tx := startTransmitter(t)
+	log := &errorLog{}
+	receiver, err := NewSignalsReceiver(tx.url, func([]string, SignalEvent) {}, ReceiverOptions{
+		Headers:        func() map[string]string { return map[string]string{"authorization": "Bearer app-token"} },
+		PollIntervalMs: 60000,
+		Log:            log,
+		Cache:          rp,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := receiver.Start(); err != nil {
+		t.Fatal(err)
+	}
+	receiver.Stop()
+	poll := func() {
+		t.Helper()
+		if _, err := receiver.PollOnce(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	settled := func(jti string) (acked, refused bool) {
+		tx.mu.Lock()
+		defer tx.mu.Unlock()
+		_, refused = tx.errs[jti]
+		return containsString(tx.acked, jti), refused
+	}
+	store.down.Store(true)
+	jti := tx.deliver(Event["accountDisabled"], map[string]any{"format": "iss_sub", "iss": tx.url, "sub": "alice"}, nil, nil, "", "")
+	poll()
+	poll()
+	if acked, refused := settled(jti); acked || refused {
+		t.Fatalf("a SET whose removal failed was settled: acked %v, refused %v", acked, refused)
+	}
+	store.down.Store(false)
+	poll()
+	poll()
+	if acked, _ := settled(jti); !acked {
+		t.Fatal("the SET was not acknowledged once the removal was made")
+	}
+	if held, _ := rp.Session("a1"); held != nil {
+		t.Fatal("alice's session was kept")
+	}
+	// Past the limit: refused, logged, kept, and made at a later poll.
+	store.down.Store(true)
+	late := tx.deliver(Event["accountDisabled"], map[string]any{"format": "iss_sub", "iss": tx.url, "sub": "bob"}, nil, nil, "", "")
+	poll()
+	receiver.mu.Lock()
+	pending := receiver.retrying[late]
+	if pending == nil {
+		receiver.mu.Unlock()
+		t.Fatal("the failed SET is not being retried")
+	}
+	pending.first = time.Now().Add(-cacheRetryLimit - time.Minute)
+	receiver.mu.Unlock()
+	poll()
+	poll()
+	if _, refused := settled(late); !refused {
+		t.Fatal("a SET past the retry limit was not refused")
+	}
+	log.mu.Lock()
+	logged := len(log.errors) > 0 && strings.Contains(log.errors[len(log.errors)-1], late)
+	log.mu.Unlock()
+	if !logged {
+		t.Fatal("giving up on the SET was not logged at error level with its jti")
+	}
+	store.down.Store(false)
+	if held, _ := rp.Session("b1"); held == nil {
+		t.Fatal("bob's session went while the store was down")
+	}
+	poll()
+	if held, _ := rp.Session("b1"); held != nil {
+		t.Fatal("the kept removal was not made at a later poll")
+	}
+}
+
+// The index is written before the session, and a sign-in is filed even
+// when a revocation of the same person runs between the two.
+func TestTokenCacheSignInIsFiledBeforeItIsHeld(t *testing.T) {
+	stub := startProvider(t)
+	rp := mustCreate(t, stub.config(nil))
+	store := NewMemoryCacheStore(0)
+	rp.SetCacheStore(store, staticKeys(t, map[string][]byte{"k": randomKey(t)}, "k", randomKey(t)))
+	const n = 12
+	release(2*n, func(i int) {
+		if i < n {
+			request, err := rp.AuthorizeOptions(AuthorizeOptions{LoginHint: "alice"})
+			if err != nil {
+				return
+			}
+			_, location := manual(t, request.URL)
+			_, _ = rp.CompleteSession(queryOf(location), request, fmt.Sprint("a", i))
+			return
+		}
+		_, _ = rp.RevokeCachedSessions("", "alice", "", false)
+	})
+	_, _ = rp.RevokeCachedSessions("", "alice", "", false)
+	for i := 0; i < n; i++ {
+		if held, _ := rp.Session(fmt.Sprint("a", i)); held != nil {
+			t.Fatalf("a%d survived a revocation after every sign-in", i)
+		}
+	}
+}
+
+// Index slots orphaned by failures past the store's reach are swept once
+// they pass the backstop, and the index of every live session is kept.
+func TestTokenCacheIndexBackstopSweepsOrphans(t *testing.T) {
+	stub := startProvider(t)
+	rp := mustCreate(t, stub.config(nil))
+	store := NewMemoryCacheStore(2)
+	rp.SetCacheStore(store, staticKeys(t, map[string][]byte{"k": randomKey(t)}, "k", randomKey(t)))
+	cache := rp.sessionCache()
+	// Orphans: index slots naming sessions that were deleted around the
+	// index (a tampered entry, a sign-out that could not read it).
+	for i := 0; i < 12; i++ {
+		login := &Login{Subject: fmt.Sprint("ghost-", i), SID: fmt.Sprint("gs-", i), Email: fmt.Sprint("g", i, "@example.com")}
+		slot, _ := cache.slot(fmt.Sprint("g", i))
+		_ = cache.indexAdd(login, slot)
+	}
+	if !store.indexOverBackstop() {
+		t.Fatal("the orphans did not pass the backstop")
+	}
+	signInAs(t, rp, "alice", "a1")
+	store.mu.Lock()
+	indexes := store.indexes
+	store.mu.Unlock()
+	if indexes != 3 {
+		t.Fatalf("%d index slots after the sweep, want alice's 3", indexes)
+	}
+	if removed, err := rp.RevokeCachedSessions("", "alice", "", false); err != nil || removed != 1 {
+		t.Fatalf("alice's session lost its index: %d %v", removed, err)
+	}
+}
+
+// At the bound an expired session goes before a live older one.
+func TestTokenCacheBoundTakesExpiredFirst(t *testing.T) {
+	stub := startProvider(t)
+	rp := mustCreate(t, stub.config(map[string]any{"sessionIdleTimeoutSec": 3600}))
+	store := NewMemoryCacheStore(2)
+	rp.SetCacheStore(store, staticKeys(t, map[string][]byte{"k": randomKey(t)}, "k", randomKey(t)))
+	signInAs(t, rp, "u0", "s0")
+	signInAs(t, rp, "u1", "s1")
+	cache := rp.sessionCache()
+	stale, _, _ := cache.load("s1")
+	stale.LastUsedAt = nowSec() - 7200
+	if err := cache.save("s1", stale); err != nil {
+		t.Fatal(err)
+	}
+	signInAs(t, rp, "u2", "s2")
+	if held, _ := rp.Session("s0"); held == nil {
+		t.Fatal("the oldest live session went before an idle one")
+	}
+	if held, _, _ := cache.load("s1"); held != nil {
+		t.Fatal("the idle session was kept at the bound")
+	}
+}
+
+// A cache SetCacheStore replaces is taken off its store's listeners.
+func TestTokenCacheReplacedCacheStopsListening(t *testing.T) {
+	stub := startProvider(t)
+	rp := mustCreate(t, stub.config(nil))
+	store := NewMemoryCacheStore(0)
+	keys := staticKeys(t, map[string][]byte{"k": randomKey(t)}, "k", randomKey(t))
+	for i := 0; i < 3; i++ {
+		rp.SetCacheStore(store, keys)
+	}
+	store.mu.Lock()
+	listening := len(store.listeners)
+	store.mu.Unlock()
+	if listening != 1 {
+		t.Fatalf("%d listeners after three SetCacheStore calls", listening)
+	}
+	rp.SetSessionStore(nil)
+	store.mu.Lock()
+	listening = len(store.listeners)
+	store.mu.Unlock()
+	if listening != 0 {
+		t.Fatalf("%d listeners after leaving the store", listening)
 	}
 }

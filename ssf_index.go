@@ -93,14 +93,20 @@ func (s *SessionIndex) Add(session map[string]any) map[string]any {
 	previous := s.open(slot)
 	if len(s.sessions) >= s.max && s.sessions[slot] == nil {
 		now := nowSec()
-		for _, key := range append([]string{}, s.order...) {
+		gone := map[string]bool{}
+		for _, key := range s.order {
 			if entry := s.sessions[key]; entry != nil && s.expired(entry, now) {
-				s.drop(key)
+				gone[key] = true
 			}
 		}
-		for len(s.sessions) >= s.max && len(s.order) > 0 {
-			s.drop(s.order[0])
+		// Then the oldest, until there is room: one pass over the order.
+		for _, key := range s.order {
+			if len(s.sessions)-len(gone) < s.max {
+				break
+			}
+			gone[key] = true
 		}
+		s.dropAll(gone)
 	}
 	stored := map[string]any{}
 	for k, v := range session {
@@ -163,15 +169,24 @@ func (s *SessionIndex) unfile(entry *sessionIndexEntry, slot string) {
 
 // drop removes a slot from the table, its lookups and the order.
 func (s *SessionIndex) drop(slot string) {
-	entry := s.sessions[slot]
-	if entry == nil {
+	s.dropAll(map[string]bool{slot: true})
+}
+
+// dropAll removes slots from the table and their lookups, and compacts the
+// order in a single pass.
+func (s *SessionIndex) dropAll(gone map[string]bool) {
+	if len(gone) == 0 {
 		return
 	}
-	s.unfile(entry, slot)
-	delete(s.sessions, slot)
+	for slot := range gone {
+		if entry := s.sessions[slot]; entry != nil {
+			s.unfile(entry, slot)
+			delete(s.sessions, slot)
+		}
+	}
 	kept := s.order[:0]
 	for _, key := range s.order {
-		if key != slot {
+		if !gone[key] {
 			kept = append(kept, key)
 		}
 	}
@@ -196,19 +211,21 @@ func (s *SessionIndex) Live() []map[string]any {
 	defer s.mu.Unlock()
 	now := nowSec()
 	var out []map[string]any
-	for _, slot := range append([]string{}, s.order...) {
+	gone := map[string]bool{}
+	for _, slot := range s.order {
 		entry := s.sessions[slot]
 		if entry == nil {
 			continue
 		}
 		if s.expired(entry, now) {
-			s.drop(slot)
+			gone[slot] = true
 			continue
 		}
 		if session := s.open(slot); session != nil {
 			out = append(out, session)
 		}
 	}
+	s.dropAll(gone)
 	return out
 }
 
@@ -221,19 +238,21 @@ func (s *SessionIndex) find(key string) []map[string]any {
 	}
 	now := nowSec()
 	var out []map[string]any
-	for _, slot := range append([]string{}, s.order...) {
+	gone := map[string]bool{}
+	for _, slot := range s.order {
 		if _, filed := s.lookups[key][slot]; !filed {
 			continue
 		}
 		entry := s.sessions[slot]
 		if s.expired(entry, now) {
-			s.drop(slot)
+			gone[slot] = true
 			continue
 		}
 		if session := s.open(slot); session != nil {
 			out = append(out, session)
 		}
 	}
+	s.dropAll(gone)
 	return out
 }
 

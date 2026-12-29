@@ -4,6 +4,7 @@
 package oidc
 
 import (
+	"container/heap"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,27 +55,43 @@ type CompareAndSetter interface {
 // number of sessions it holds. Index slots are not counted.
 const DefaultMaxCacheEntries = 100000
 
+// indexBackstop is how many index slots, per session the bound allows, a
+// MemoryCacheStore holds before the relying party sweeps out the index
+// slots whose sessions are all gone. A live session is filed under at most
+// three, so past four there are orphans to find.
+const indexBackstop = 4
+
 // MemoryCacheStore is a CacheStore and CompareAndSetter in this process's
 // memory. It is bounded at the insert by the number of sessions it holds:
-// at the bound the oldest session goes first, and the index entries that
-// name it go with it. Index slots are neither counted nor evicted; each
-// goes when the last session it names goes. Two relying parties given the
-// same MemoryCacheStore behave as two processes sharing one backing store.
+// at the bound an expired session goes first, then the oldest, and the
+// index entries that name it go with it. Index slots are neither counted
+// nor evicted; each goes when the last session it names goes. Two relying
+// parties given the same MemoryCacheStore behave as two processes sharing
+// one backing store.
 type MemoryCacheStore struct {
 	mu      sync.Mutex
 	max     int
 	seq     uint64
 	entries map[string]memoryCacheEntry
-	// counted is the number of entries that are sessions, not index slots.
+	// counted is the number of entries that are sessions; indexes the
+	// number that are index slots.
 	counted int
+	indexes int
 	// order is the insertion order of sessions, as (slot, version at
 	// insert). A delete leaves its pair behind, skipped at eviction because
 	// the version no longer matches, so a delete is O(1); order is
 	// compacted when stale pairs reach the bound.
 	order []memoryCacheSlot
-	// evicted is told of each session the bound evicts, after the store's
-	// lock is released, so the relying party can take it out of the index.
-	evicted []func(slot string, value []byte)
+	// expiries is a min-heap of when sessions expire, as the relying party
+	// noted them: plaintext metadata, no identifier and nothing decrypted.
+	// A pair whose slot was written again is skipped; the heap is compacted
+	// when it passes twice the bound.
+	expiries expiryHeap
+	// listeners are told of each session the bound evicts, after the
+	// store's lock is released, so the relying party can take it out of
+	// the index.
+	listeners  map[uint64]func(slot string, value []byte)
+	listenerID uint64
 }
 
 type memoryCacheSlot struct {
@@ -88,6 +105,8 @@ type memoryCacheEntry struct {
 	// first written at, which its pair in order carries.
 	version  uint64
 	inserted uint64
+	// expires is when the session expires (Unix seconds), 0 not noted.
+	expires float64
 }
 
 type memoryEviction struct {
@@ -95,12 +114,35 @@ type memoryEviction struct {
 	value []byte
 }
 
+type expiryPair struct {
+	at      float64
+	slot    string
+	version uint64
+}
+
+type expiryHeap []expiryPair
+
+func (h expiryHeap) Len() int { return len(h) }
+
+func (h expiryHeap) Less(i, j int) bool { return h[i].at < h[j].at }
+
+func (h expiryHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+
+func (h *expiryHeap) Push(x any) { *h = append(*h, x.(expiryPair)) }
+
+func (h *expiryHeap) Pop() any {
+	old := *h
+	last := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return last
+}
+
 // NewMemoryCacheStore holds at most maxEntries sessions (0: the default).
 func NewMemoryCacheStore(maxEntries int) *MemoryCacheStore {
 	if maxEntries <= 0 {
 		maxEntries = DefaultMaxCacheEntries
 	}
-	return &MemoryCacheStore{max: maxEntries, entries: map[string]memoryCacheEntry{}}
+	return &MemoryCacheStore{max: maxEntries, entries: map[string]memoryCacheEntry{}, listeners: map[uint64]func(string, []byte){}}
 }
 
 // isIndexSlot is a revocation index slot, which the bound does not count.
@@ -108,10 +150,26 @@ func isIndexSlot(slot string) bool {
 	return strings.HasPrefix(slot, indexNamespace+"/")
 }
 
-func (m *MemoryCacheStore) onEvict(fn func(slot string, value []byte)) {
+// onEvict adds a listener and answers the function that removes it.
+func (m *MemoryCacheStore) onEvict(fn func(slot string, value []byte)) func() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.evicted = append(m.evicted, fn)
+	m.listenerID++
+	id := m.listenerID
+	m.listeners[id] = fn
+	return func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		delete(m.listeners, id)
+	}
+}
+
+func (m *MemoryCacheStore) listenersLocked() []func(string, []byte) {
+	out := make([]func(string, []byte), 0, len(m.listeners))
+	for _, fn := range m.listeners {
+		out = append(out, fn)
+	}
+	return out
 }
 
 // tell runs the eviction listeners outside the lock, then wipes the copies.
@@ -122,6 +180,50 @@ func (m *MemoryCacheStore) tell(gone []memoryEviction, listeners []func(string, 
 		}
 		wipe(one.value)
 	}
+}
+
+// noteExpiry records when the session in slot expires, so the bound takes
+// it before a live one. It applies to the slot as it is now written.
+func (m *MemoryCacheStore) noteExpiry(slot string, at float64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	entry, ok := m.entries[slot]
+	if !ok || isIndexSlot(slot) || at <= 0 {
+		return
+	}
+	entry.expires = at
+	m.entries[slot] = entry
+	heap.Push(&m.expiries, expiryPair{at: at, slot: slot, version: entry.version})
+	if len(m.expiries) > 2*m.max {
+		kept := m.expiries[:0]
+		for _, pair := range m.expiries {
+			if held, ok := m.entries[pair.slot]; ok && held.version == pair.version && held.expires == pair.at {
+				kept = append(kept, pair)
+			}
+		}
+		m.expiries = kept
+		heap.Init(&m.expiries)
+	}
+}
+
+// indexOverBackstop says whether index slots have passed the backstop.
+func (m *MemoryCacheStore) indexOverBackstop() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.indexes > indexBackstop*m.max
+}
+
+// indexSlotList is every index slot held.
+func (m *MemoryCacheStore) indexSlotList() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]string, 0, m.indexes)
+	for slot := range m.entries {
+		if isIndexSlot(slot) {
+			out = append(out, slot)
+		}
+	}
+	return out
 }
 
 func (m *MemoryCacheStore) Get(slot string) ([]byte, string, error) {
@@ -137,7 +239,7 @@ func (m *MemoryCacheStore) Get(slot string) ([]byte, string, error) {
 func (m *MemoryCacheStore) Set(slot string, value []byte) error {
 	m.mu.Lock()
 	gone := m.put(slot, value)
-	listeners := m.evicted
+	listeners := m.listenersLocked()
 	m.mu.Unlock()
 	m.tell(gone, listeners)
 	return nil
@@ -167,7 +269,7 @@ func (m *MemoryCacheStore) CompareAndSet(slot, expected string, next []byte) (bo
 	} else {
 		gone = m.put(slot, next)
 	}
-	listeners := m.evicted
+	listeners := m.listenersLocked()
 	m.mu.Unlock()
 	m.tell(gone, listeners)
 	return true, nil
@@ -180,6 +282,13 @@ func (m *MemoryCacheStore) Len() int {
 	return len(m.entries)
 }
 
+func (m *MemoryCacheStore) evictLocked(slot string, held memoryCacheEntry, gone []memoryEviction) []memoryEviction {
+	gone = append(gone, memoryEviction{slot: slot, value: held.value})
+	delete(m.entries, slot)
+	m.counted--
+	return gone
+}
+
 func (m *MemoryCacheStore) put(slot string, value []byte) []memoryEviction {
 	m.seq++
 	if old, exists := m.entries[slot]; exists {
@@ -189,16 +298,25 @@ func (m *MemoryCacheStore) put(slot string, value []byte) []memoryEviction {
 	}
 	if isIndexSlot(slot) {
 		m.entries[slot] = memoryCacheEntry{value: append([]byte(nil), value...), version: m.seq, inserted: m.seq}
+		m.indexes++
 		return nil
 	}
 	var gone []memoryEviction
+	if m.counted >= m.max {
+		// Expired sessions first, from the plaintext expiry heap.
+		now := nowSec()
+		for m.counted >= m.max && len(m.expiries) > 0 && m.expiries[0].at <= now {
+			pair := heap.Pop(&m.expiries).(expiryPair)
+			if held, ok := m.entries[pair.slot]; ok && held.version == pair.version && held.expires == pair.at {
+				gone = m.evictLocked(pair.slot, held, gone)
+			}
+		}
+	}
 	for m.counted >= m.max && len(m.order) > 0 {
 		oldest := m.order[0]
 		m.order = m.order[1:]
 		if held, ok := m.entries[oldest.slot]; ok && held.inserted == oldest.version {
-			gone = append(gone, memoryEviction{slot: oldest.slot, value: held.value})
-			delete(m.entries, oldest.slot)
-			m.counted--
+			gone = m.evictLocked(oldest.slot, held, gone)
 		}
 	}
 	if len(m.order) >= 2*m.max {
@@ -220,7 +338,9 @@ func (m *MemoryCacheStore) remove(slot string) {
 	if entry, ok := m.entries[slot]; ok {
 		wipe(entry.value)
 		delete(m.entries, slot)
-		if !isIndexSlot(slot) {
+		if isIndexSlot(slot) {
+			m.indexes--
+		} else {
 			m.counted--
 		}
 	}

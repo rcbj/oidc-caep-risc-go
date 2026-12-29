@@ -249,7 +249,7 @@ func Create(config map[string]any) (*RelyingParty, error) {
 		}
 	}
 	memory := NewMemorySessionStore()
-	return &RelyingParty{
+	rp := &RelyingParty{
 		config:       config,
 		metadata:     metadata,
 		key:          key,
@@ -262,7 +262,9 @@ func Create(config map[string]any) (*RelyingParty, error) {
 		store:        memory,
 		cache:        memory.cache,
 		sessionLocks: map[string]*sessionLock{},
-	}, nil
+	}
+	memory.cache.setLifetimes(rp.lifetimes)
+	return rp, nil
 }
 
 // dpopFor is the DPoP key under the dpop setting, or nil when no proofs are
