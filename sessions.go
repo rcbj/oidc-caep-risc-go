@@ -156,11 +156,20 @@ func (c *sessionCache) loadSlot(slot string) (*Login, string, error) {
 		return nil, "", err
 	}
 	var login Login
-	if c.codec.open(sessionNamespace, slot, data, &login) != nil {
+	switch err := c.codec.open(sessionNamespace, slot, data, &login); err {
+	case nil:
+		return &login, version, nil
+	case errCacheEntry:
+		// Altered, moved or malformed: delete it, over the version read.
 		_, _ = c.swapSlot(slot, version, nil)
 		return nil, "", nil
+	case errCacheUnknownKey:
+		// Written under a key this process has not been given yet: a
+		// miss, and the entry stays for the processes that hold the key.
+		return nil, "", nil
+	default:
+		return nil, "", err
 	}
-	return &login, version, nil
 }
 
 // legacyVersion stands in for a version in a store that has none: the
@@ -328,8 +337,17 @@ func (c *sessionCache) indexSlots(input string) ([]string, string, string, error
 		return nil, slot, "", nil
 	}
 	var entry indexEntry
-	if c.codec.open(indexNamespace, slot, data, &entry) != nil {
+	switch err := c.codec.open(indexNamespace, slot, data, &entry); err {
+	case nil:
+	case errCacheEntry:
+		// Altered or malformed: it is rewritten whole by the next update.
 		entry.Slots = nil
+	default:
+		// The provider failed, or another process wrote it under a key
+		// this one has not been given yet: never rewrite an index this
+		// process could not read, or the other process's sessions would
+		// fall out of it.
+		return nil, "", "", err
 	}
 	return entry.Slots, slot, version, nil
 }

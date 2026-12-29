@@ -630,3 +630,124 @@ func TestHardenProcessIsOptIn(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// flakyKeys is a provider whose KMS can be down.
+type flakyKeys struct {
+	*StaticCacheKeyProvider
+	down atomic.Bool
+}
+
+func (f *flakyKeys) ByID(kid string) ([]byte, error) {
+	if f.down.Load() {
+		return nil, fmt.Errorf("kms unavailable")
+	}
+	return f.StaticCacheKeyProvider.ByID(kid)
+}
+
+// A provider that fails (a KMS outage) is an error and keeps the entry; an
+// envelope under a key id this process does not hold yet (a rolling
+// rotation) is a miss and keeps the entry; only a failed tag or a
+// malformed envelope deletes it.
+func TestTokenCacheKeyFailuresKeepTheEntry(t *testing.T) {
+	store := NewMemoryCacheStore(0)
+	k1, k2, index := randomKey(t), randomKey(t), randomKey(t)
+	flaky := &flakyKeys{StaticCacheKeyProvider: staticKeys(t, map[string][]byte{"k1": k1}, "k1", index)}
+	cache := newByteCache(store, flaky)
+	if err := cache.save("s", &Login{AccessToken: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	slot, _ := cache.slot("s")
+	flaky.down.Store(true)
+	if got, _, err := cache.load("s"); err == nil || got != nil {
+		t.Fatalf("a provider outage read as %v, %v", got, err)
+	}
+	if data, _, _ := store.Get(slot); data == nil {
+		t.Fatal("a provider outage deleted the entry")
+	}
+	flaky.down.Store(false)
+	if got, _, err := cache.load("s"); err != nil || got == nil {
+		t.Fatal("the entry did not read once the provider was back")
+	}
+	// Process two has k2 already and writes under it; process one has not
+	// been given k2 yet.
+	ahead := newByteCache(store, staticKeys(t, map[string][]byte{"k1": k1, "k2": k2}, "k2", index))
+	_ = ahead.save("s", &Login{AccessToken: "b"})
+	if got, _, err := cache.load("s"); err != nil || got != nil {
+		t.Fatalf("an unknown key id read as %v, %v", got, err)
+	}
+	if got, _, _ := ahead.load("s"); got == nil || got.AccessToken != "b" {
+		t.Fatal("an unknown key id deleted the entry for the process that holds the key")
+	}
+	// The index under an unknown key id is not rewritten by this process.
+	login := &Login{Subject: "alice", AccessToken: "c"}
+	_ = ahead.save("t", login)
+	tSlot, _ := ahead.slot("t")
+	_ = ahead.indexAdd(login, tSlot)
+	if err := cache.indexAdd(&Login{Subject: "alice"}, slot); err == nil {
+		t.Fatal("an index under an unknown key id was rewritten")
+	}
+	if removed, err := ahead.indexRemove("sub\x00alice"); err != nil || removed != 1 {
+		t.Fatalf("the index lost a session: %d %v", removed, err)
+	}
+	// A failed tag deletes.
+	_ = ahead.save("u", &Login{AccessToken: "d"})
+	uSlot, _ := ahead.slot("u")
+	data, _, _ := store.Get(uSlot)
+	data[len(data)-4] ^= 1
+	_ = store.Set(uSlot, data)
+	if got, _, _ := ahead.load("u"); got != nil {
+		t.Fatal("an altered entry read")
+	}
+	if data, _, _ := store.Get(uSlot); data != nil {
+		t.Fatal("an altered entry was kept")
+	}
+}
+
+// Two relying parties over one MemorySessionStore share its key: the key
+// belongs to the store, not to the client.
+func TestTokenCacheMemoryStoreKeyBelongsToTheStore(t *testing.T) {
+	stub := startProvider(t)
+	store := NewMemorySessionStore()
+	one := mustCreate(t, stub.config(nil))
+	two := mustCreate(t, stub.config(nil))
+	one.SetSessionStore(store)
+	two.SetSessionStore(store)
+	login := completeSession(t, one, "shared-store")
+	held, err := two.Session("shared-store")
+	if err != nil || held == nil || held.AccessToken != login.AccessToken {
+		t.Fatalf("the second client could not read the store: %v %v", held, err)
+	}
+}
+
+// A refresh that read version v, overtaken by a revocation and a new
+// sign-in under the same session id, does not write its tokens over the
+// new sign-in: versions never repeat after a delete.
+func TestTokenCacheRefreshDoesNotOverwriteASignInAfterRevocation(t *testing.T) {
+	var pair sharedPair
+	var interleave atomic.Bool
+	var fresh atomic.Value
+	pair = twoProcessesHooked(t, func(_ string, body []byte) {
+		if strings.Contains(string(body), "grant_type=refresh_token") && interleave.CompareAndSwap(true, false) {
+			if _, err := pair.two.RevokeCachedSessions("", "alice", "", false); err != nil {
+				t.Errorf("revoke: %v", err)
+			}
+			fresh.Store(signInAs(t, pair.two, "alice", "s").AccessToken)
+		}
+	})
+	signInAs(t, pair.one, "alice", "s")
+	expireSoon(t, pair.one, "s")
+	interleave.Store(true)
+	_, _ = pair.one.SessionAccessToken("s")
+	held, _ := pair.two.Session("s")
+	if held == nil || held.AccessToken != fresh.Load().(string) {
+		t.Fatal("the refresh wrote the revoked session's tokens over the new sign-in")
+	}
+	store := NewMemoryCacheStore(0)
+	_ = store.Set("x", []byte("1"))
+	_, v, _ := store.Get("x")
+	_ = store.Delete("x")
+	_ = store.Set("x", []byte("2"))
+	if ok, _ := store.CompareAndSet("x", v, []byte("3")); ok {
+		t.Fatal("a version from before a delete matched the slot written after it")
+	}
+}

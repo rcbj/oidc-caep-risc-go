@@ -33,7 +33,7 @@ Each entry the store holds is an envelope, serialised as JSON:
 
 A fresh random nonce is drawn for every write. The additional authenticated data is the length-prefixed (4-byte big-endian length, then the bytes) concatenation of `iya-token-cache/v1`, the store namespace (`oidc-session`, `oidc-index`), the hashed slot key and the `kid`, so an envelope copied to another slot, namespace or key id does not open.
 
-When an entry does not open (altered, moved, under a key the provider no longer has, or a plaintext entry from before a key was configured) it is **deleted and read as no session**: the person signs in again. It is never an error the application has to handle.
+What happens when an entry does not open depends on why. **Only a failed authentication tag or a malformed envelope** (altered, moved to another slot, or a plaintext entry from before a key was configured) **deletes the entry**, which then reads as no session: the person signs in again. An envelope under a key id the provider does not know (a rolling rotation where another process already has the new key) is a miss and **is kept**. A provider that fails (a KMS outage) makes the read an error (`OidcError` code `session`) and **keeps the entry**; nothing is deleted while the provider is down. An index entry this process cannot read for either of those reasons is never rewritten by it.
 
 ## Stores and key providers
 
@@ -63,7 +63,7 @@ type CacheKeyProvider interface {
 
 No KMS or store SDK is a dependency of the library: an application that wants one implements `CacheKeyProvider` or `CacheStore` with it.
 
-**Rotation.** New entries are written with `Current()`; an entry is read with the key its `kid` names, so entries under the previous key stay readable until they expire. Keep a retired key in the provider for the absolute lifetime (30 days by default), then remove it.
+**Rotation.** New entries are written with `Current()`; an entry is read with the key its `kid` names, so entries under the previous key stay readable until they expire. Roll a new key out to every process (in `ByID`) before any process makes it `Current()`; a process that meets an id it does not hold yet treats that entry as a miss and leaves it. Keep a retired key in the provider for the absolute lifetime (30 days by default), then remove it.
 
 **Several processes.** Give every process the same keys and index key, and the same store.
 
@@ -71,7 +71,7 @@ No KMS or store SDK is a dependency of the library: an application that wants on
 
 ## Lifetimes
 
-Each entry carries `CreatedAt` and `LastUsedAt` (`Login` fields). At every read an entry past `sessionAbsoluteLifetimeSec` since it was created, or not read for `sessionIdleTimeoutSec`, is deleted and reported as no session. There are no timers: the check is at the read. `LastUsedAt` is written back at most once a minute, by compare-and-set, so reads stay cheap. The built-in memory store keeps its size bound (100 000 slots by default, `NewMemoryCacheStore(n)`), applied at the insert.
+Each entry carries `CreatedAt` and `LastUsedAt` (`Login` fields). At every read an entry past `sessionAbsoluteLifetimeSec` since it was created, or not read for `sessionIdleTimeoutSec`, is deleted and reported as no session. There are no timers: the check is at the read. `LastUsedAt` is written back at most once a minute, by compare-and-set, so reads stay cheap. The built-in memory store keeps its size bound (100 000 slots by default, `NewMemoryCacheStore(n)`), applied at the insert: the oldest slot goes, found from plaintext insertion metadata in amortised O(1), nothing decrypted. Its versions never repeat, even after a slot is deleted and written again, so a refresh that read an entry later revoked and signed in again never writes over the new sign-in. The random key of a `MemorySessionStore` belongs to the store: relying parties given the same store share it.
 
 ## Refresh
 

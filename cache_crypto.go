@@ -240,11 +240,23 @@ func (c cacheCodec) seal(namespace, slot string, value any) ([]byte, error) {
 	})
 }
 
-// errCacheEntry is an entry that does not open: wrong or retired key,
-// altered, moved to another slot, or written before a key was configured.
+// errCacheEntry is an entry that does not open because it is wrong: a
+// malformed envelope, an authentication tag that fails (altered, moved to
+// another slot), or a plaintext entry from before a key was configured. It
+// is the only failure that deletes the entry.
 var errCacheEntry = errors.New("the cache entry does not open")
 
-// open is seal's inverse. Any failure is errCacheEntry, never the detail.
+// errCacheUnknownKey is an envelope under a key id the provider does not
+// know. During a rolling rotation another process may already write under a
+// key this one has not been given, so the entry is a miss and is kept.
+var errCacheUnknownKey = errors.New("the cache entry is under a key this process does not hold")
+
+// errCacheKeyUnavailable is a provider that failed (a KMS outage): the entry
+// is kept and the read is an error, never a deletion.
+var errCacheKeyUnavailable = errors.New("the cache key provider failed")
+
+// open is seal's inverse. It answers one of the three errors above, never
+// the detail.
 func (c cacheCodec) open(namespace, slot string, data []byte, into any) error {
 	if c.keys == nil {
 		if json.Unmarshal(data, into) != nil {
@@ -257,8 +269,11 @@ func (c cacheCodec) open(namespace, slot string, data []byte, into any) error {
 		return errCacheEntry
 	}
 	key, err := c.keys.ByID(env.Kid)
-	if err != nil || key == nil {
-		return errCacheEntry
+	if err != nil {
+		return errCacheKeyUnavailable
+	}
+	if key == nil {
+		return errCacheUnknownKey
 	}
 	aead, err := gcmFor(key)
 	if err != nil {
