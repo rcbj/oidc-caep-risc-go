@@ -709,7 +709,7 @@ func (k *signingKey) sign(alg string, msg []byte) ([]byte, error) {
 	case keyKindSecp256k1:
 		// decred's constant-time signer, never crypto/ecdsa on a custom
 		// curve (Go's generic path is variable time and is refused in FIPS
-		// 140-3 only mode); jwx verifies ES256K.
+		// 140-3 only mode); sigalgs.go verifies ES256K.
 		digest := sha256.Sum256(msg)
 		sig := secp256k1ecdsa.Sign(k.k1, digest[:])
 		r, s := sig.R(), sig.S()
