@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/lestrrat-go/jwx/v4/jwa"
 )
 
 // jweHeader is the protected header of a compact JWE.
@@ -244,5 +246,49 @@ func TestJWENonCanonicalBase64urlIsRefused(t *testing.T) {
 	}
 	if members == 0 || epks == 0 {
 		t.Fatalf("key members checked: %d, epk members checked: %d", members, epks)
+	}
+}
+
+// jwxRegistries lists jwx's process-wide algorithm registries.
+func jwxRegistries() string {
+	var names []string
+	for _, alg := range jwa.SignatureAlgorithms() {
+		names = append(names, "sig:"+alg.String())
+	}
+	for _, alg := range jwa.KeyEncryptionAlgorithms() {
+		names = append(names, "kek:"+alg.String())
+	}
+	for _, alg := range jwa.ContentEncryptionAlgorithms() {
+		names = append(names, "enc:"+alg.String())
+	}
+	sort.Strings(names)
+	return strings.Join(names, ",")
+}
+
+// Decrypting, verifying and signing on every row leaves jwx's registries as
+// they were: the iya rows are dispatched before jwx and never written into
+// them, so another jwx user in the program keeps its own algorithms.
+func TestJWELeavesTheJWXRegistriesAlone(t *testing.T) {
+	before := jwxRegistries()
+	for _, v := range loadJWEVectors(t) {
+		key, err := newDecryptionKey(v.PrivateJWK)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, _ = decryptJWE(v.JWE, []*decryptionKey{key}, jweOptions{AllowCBC: true})
+	}
+	for _, v := range joseVectors(t) {
+		joseVerifyVector(v)
+	}
+	if after := jwxRegistries(); after != before {
+		t.Fatalf("jwx's registries changed:\n%s\n%s", before, after)
+	}
+	for alg, row := range jweProviders {
+		if row.provider != joseIya {
+			continue
+		}
+		if _, ok := jwa.LookupKeyEncryptionAlgorithm(alg); ok {
+			t.Logf("jwx itself knows %s (its own built-in); it is still opened by this library", alg)
+		}
 	}
 }

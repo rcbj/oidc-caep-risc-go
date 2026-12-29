@@ -12,12 +12,14 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/lestrrat-go/jwx/v4/jwa"
 	"github.com/lestrrat-go/jwx/v4/jwk"
 )
 
@@ -113,7 +115,7 @@ func joseVerifyVector(v joseVector) bool {
 
 // Every vector goes through the route its row names: a standard row's key is
 // a jwx key and jwx verifies it (the Ed448 row excepted, which no jwx call
-// takes), an iya row's through the verifier registered with jwx. Every valid
+// takes), an iya row's through sigalgs.go, never jwx. Every valid
 // vector verifies and every negative one is refused.
 func TestJOSEProviderRoutesEveryVector(t *testing.T) {
 	routed := map[string]bool{}
@@ -146,10 +148,9 @@ func TestJOSEProviderRoutesEveryVector(t *testing.T) {
 		}
 	}
 	for name, row := range jwsProviders {
-		if strings.HasPrefix(name, "HS") || name == "Ed25519" {
-			// No iya-sts vector signs with a shared secret, and iya-sts never
-			// signs with the RFC 9864 Ed25519 name; the callers' own tests
-			// cover both.
+		if name == "Ed25519" {
+			// iya-sts never signs with the RFC 9864 Ed25519 name; the
+			// callers' own tests cover it.
 			continue
 		}
 		found := false
@@ -197,10 +198,19 @@ func TestJOSEIyaRowsAndWhatTheyWaitFor(t *testing.T) {
 	}
 }
 
-// jwx's registries are process-wide: they are written once, and verifying
-// standard and iya algorithms from many goroutines at once (started together
-// by a barrier) gives every one the same answer. Run with -race.
+// Verifying standard and iya algorithms from many goroutines at once
+// (started together by a barrier) gives every one the same answer. Run with
+// -race. It runs twice: in a fresh process of its own, so the goroutines
+// make the first JOSE call of that process (jwx's own lazy set-up
+// included), and here.
 func TestJOSEProviderConcurrently(t *testing.T) {
+	if os.Getenv("JOSE_COLD_START") == "" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestJOSEProviderConcurrently$", "-test.count=1")
+		cmd.Env = append(os.Environ(), "JOSE_COLD_START=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("the cold-start run failed: %v\n%s", err, out)
+		}
+	}
 	var valid []joseVector
 	var invalid []joseVector
 	for _, v := range joseVectors(t) {
@@ -317,5 +327,38 @@ func TestJOSENonCanonicalBase64urlIsRefused(t *testing.T) {
 	}
 	if members == 0 {
 		t.Fatal("no key member was checked")
+	}
+}
+
+// joseJWXAlgorithms is the set of signature algorithms jwx's process-wide
+// registry holds.
+func joseJWXAlgorithms() string {
+	var names []string
+	for _, alg := range jwa.SignatureAlgorithms() {
+		names = append(names, alg.String())
+	}
+	sort.Strings(names)
+	return strings.Join(names, ",")
+}
+
+// The iya rows are this library's own and are never written into jwx's
+// process-wide registry, so another jwx user in the program (one that
+// imports github.com/jwx-go/compsig/v4, say) keeps its own algorithms, and
+// none of ours appear to it.
+func TestJOSELeavesTheJWXRegistryAlone(t *testing.T) {
+	before := joseJWXAlgorithms()
+	for _, v := range joseVectors(t) {
+		joseVerifyVector(v)
+	}
+	if after := joseJWXAlgorithms(); after != before {
+		t.Fatalf("verifying changed jwx's registry:\n%s\n%s", before, after)
+	}
+	for name, row := range jwsProviders {
+		if row.provider != joseIya {
+			continue
+		}
+		if _, ok := jwa.LookupSignatureAlgorithm(name); ok {
+			t.Errorf("jwx knows the iya row %s", name)
+		}
 	}
 }

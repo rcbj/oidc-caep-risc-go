@@ -8,6 +8,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/hmac"
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/sha512"
@@ -221,9 +222,12 @@ func signRaw(key any, spec algSpec, input []byte) ([]byte, error) {
 	if !ok {
 		return nil, errCode("protocol", "hmac key is not bytes")
 	}
-	alg := map[string]string{"sha256": "HS256", "sha384": "HS384", "sha512": "HS512"}[spec.hash]
-	// jwx's HMAC signer (joseprovider.go).
-	return joseSignInput(alg, secret, input)
+	// HMAC is this library's own (crypto/hmac), outside the shared JOSE
+	// provider's table.
+	_, fn := hashOf(spec.hash)
+	mac := hmac.New(fn, secret)
+	mac.Write(input)
+	return mac.Sum(nil), nil
 }
 
 func concatRS(r, s *big.Int, size int) []byte {
@@ -239,7 +243,8 @@ func concatRS(r, s *big.Int, size int) []byte {
 // The library's policy is checked here (the key type and curve bound to alg,
 // RSA of 2048 bits or more); the signature is checked by the JOSE provider
 // (joseprovider.go): jwx's verifier for a standard row, sigalgs.go for an iya
-// one (EdDSA on Ed448, SLH-DSA, the composites).
+// one (EdDSA on Ed448, SLH-DSA, the composites), never through jwx. HMAC is
+// crypto/hmac.
 func VerifySignature(key any, alg string, input, signature []byte) bool {
 	spec, ok := algSpecs[alg]
 	if !ok || key == nil {
@@ -247,8 +252,15 @@ func VerifySignature(key any, alg string, input, signature []byte) bool {
 	}
 	switch spec.mode {
 	case "hmac":
+		// crypto/hmac, compared in constant time.
 		secret, ok := key.([]byte)
-		return ok && joseVerifyInput(alg, secret, input, signature)
+		if !ok {
+			return false
+		}
+		_, fn := hashOf(spec.hash)
+		mac := hmac.New(fn, secret)
+		mac.Write(input)
+		return hmac.Equal(mac.Sum(nil), signature)
 	case "pkcs1", "pss":
 		pub, ok := rsaPublic(key)
 		return ok && pub.N.BitLen() >= minRSABits && joseVerifyInput(alg, pub, input, signature)
@@ -284,7 +296,7 @@ func VerifySignature(key any, alg string, input, signature []byte) bool {
 }
 
 // joseVerifyInput checks a signature over a JWS signing input with jwx's
-// verifier for alg (the standard one, or the iya one registered with jwx).
+// verifier for a standard row; joseAlgorithm refuses any other.
 func joseVerifyInput(alg string, key any, input, signature []byte) bool {
 	algorithm, err := joseAlgorithm(alg)
 	if err != nil {
@@ -296,9 +308,9 @@ func joseVerifyInput(alg string, key any, input, signature []byte) bool {
 
 // verifyTokenWithJWK verifies a whole compact JWS with one JWKS key through
 // the JOSE provider: jwx parses and verifies the token for a standard row
-// (the key imported by jwx), and the iya rows go through the verifier
-// registered with jwx, or sigalgs.go for EdDSA on Ed448. key is what
-// PublicKeyFromJWK read from jwk.
+// (the key imported by jwx), and sigalgs.go verifies an iya row after the
+// provider has checked its header. key is what PublicKeyFromJWK read from
+// jwk.
 func verifyTokenWithJWK(token, alg string, jwk map[string]any, key any, input, signature []byte) bool {
 	if jwsProviderOf(alg, sprint(jwk["crv"])) == joseStandard {
 		if _, isAKP := key.(*akpPublicKey); isAKP && sprint(jwk["alg"]) != alg {

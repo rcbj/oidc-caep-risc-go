@@ -13,13 +13,14 @@ package oidc
 //     checks the protected header (the alg must be the one asked for, crit,
 //     b64), imports the JWK and verifies or signs.
 //   - iya: this library's own code (sigalgs.go, signkeys.go), for the
-//     algorithms no released library supports yet. Each one is registered
-//     with jwx once per process (jws.RegisterVerifier and jws.RegisterSigner,
-//     which call jwa.RegisterSignatureAlgorithm), so jwx still parses and
-//     checks the token and only the signature arithmetic is ours. EdDSA on
-//     an Ed448 key cannot be registered (EdDSA is a jwx built-in, and
-//     replacing it would change Ed25519 for every jwx user in the process),
-//     so the callers dispatch it to sigalgs.go before jwx is called.
+//     algorithms no released library supports yet. An iya row is chosen
+//     here before jwx is called, and nothing is registered with jwx: its
+//     algorithm registry is process-wide and a registration silently
+//     replaces another package's (github.com/jwx-go/compsig/v4's, say), so
+//     this library leaves it as every other jwx user in the program expects.
+//     joseVerifyToken checks an iya token's protected header the way jwx
+//     does for a standard one (the alg is the one asked for, no crit, no
+//     b64) before sigalgs.go checks the signature.
 //
 // Moving an iya row to standard is changing its provider here once the
 // release its pending text names ships and passes the interop vectors;
@@ -30,15 +31,11 @@ package oidc
 // more, crit refused, the error messages) stays in the callers, unchanged.
 
 import (
-	"crypto"
-	"crypto/rand"
 	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
-	"sync"
 
 	_ "github.com/jwx-go/es256k/v4" // registers ES256K and secp256k1 with jwx
 	"github.com/lestrrat-go/jwx/v4/jwa"
@@ -82,9 +79,6 @@ var jwsProviders = map[string]joseRow{
 	"ES384":              {joseStandard, ""},
 	"ES512":              {joseStandard, ""},
 	"ES256K":             {joseStandard, ""},
-	"HS256":              {joseStandard, ""},
-	"HS384":              {joseStandard, ""},
-	"HS512":              {joseStandard, ""},
 	"EdDSA":              {joseStandard, ""},
 	joseEdDSAEd448:       {joseIya, josePendingEd448},
 	"Ed25519":            {joseStandard, ""},
@@ -111,58 +105,17 @@ func jwsProviderOf(alg, crv string) string {
 	return jwsProviders[alg].provider
 }
 
-// joseIyaVerifier is a public key the iya verifier checks a signature with.
-// The method is exported so the check works across packages: jwx's registry
-// is process-wide, and when two of these libraries are linked into one
-// program the last registration serves both.
+// joseIyaVerifier is a public key the iya verifier checks a signature with
+// (sigalgs.go's AKP key).
 type joseIyaVerifier interface {
 	VerifyJOSE(alg string, msg, sig []byte) bool
 }
 
-var joseRegisterOnce sync.Once
-
-// joseRegister registers the iya algorithms with jwx, once per process. jwx's
-// registries are process-wide and are never written after this.
-func joseRegister() {
-	joseRegisterOnce.Do(func() {
-		for name, row := range jwsProviders {
-			if row.provider != joseIya || name == joseEdDSAEd448 {
-				continue
-			}
-			alg := jwa.NewSignatureAlgorithm(name)
-			if err := jws.RegisterVerifier(alg, joseVerifierFor(name)); err != nil {
-				panic(err)
-			}
-			if err := jws.RegisterSigner(alg, jws.SignerFunc(joseIyaSign)); err != nil {
-				panic(err)
-			}
-		}
-	})
-}
-
-func joseVerifierFor(name string) jws.VerifierFunc {
-	return func(key any, payload, signature []byte) error {
-		pub, ok := key.(joseIyaVerifier)
-		if !ok || !pub.VerifyJOSE(name, payload, signature) {
-			return errors.New("the signature does not verify")
-		}
-		return nil
-	}
-}
-
-// joseIyaSign signs with an iya key: a crypto.Signer that signs the message
-// itself (crypto.Hash(0)), as ML-DSA, SLH-DSA and the composites do.
-func joseIyaSign(key any, payload []byte) ([]byte, error) {
-	signer, ok := key.(crypto.Signer)
-	if !ok {
-		return nil, fmt.Errorf("a %T key does not sign", key)
-	}
-	return signer.Sign(rand.Reader, payload, crypto.Hash(0))
-}
-
 // joseAlgorithm is jwx's algorithm object for alg.
 func joseAlgorithm(alg string) (jwa.SignatureAlgorithm, error) {
-	joseRegister()
+	if jwsProviders[alg].provider != joseStandard {
+		return jwa.EmptySignatureAlgorithm(), fmt.Errorf("%s is not a standard row", alg)
+	}
 	found, ok := jwa.LookupSignatureAlgorithm(alg)
 	if !ok {
 		return jwa.EmptySignatureAlgorithm(), fmt.Errorf("jwx does not know %s", alg)
@@ -187,8 +140,6 @@ func joseStandardKey(raw map[string]any, minBits int) (jwk.Key, error) {
 		members = []string{"crv", "x"}
 	case "AKP":
 		members = []string{"alg", "pub"}
-	case "oct":
-		members = []string{"k"}
 	default:
 		return nil, fmt.Errorf("unsupported kty %v", raw["kty"])
 	}
@@ -218,8 +169,7 @@ func joseStandardKey(raw map[string]any, minBits int) (jwk.Key, error) {
 }
 
 // joseVerifyCompact verifies a compact JWS under alg with key through jwx and
-// returns the payload jwx verified. key is a jwk.Key from joseStandardKey for
-// a standard row, or a joseIyaVerifier for an iya row.
+// returns the payload jwx verified. key is a jwk.Key from joseStandardKey.
 func joseVerifyCompact(token, alg string, key any) ([]byte, error) {
 	algorithm, err := joseAlgorithm(alg)
 	if err != nil {
@@ -229,8 +179,8 @@ func joseVerifyCompact(token, alg string, key any) ([]byte, error) {
 }
 
 // joseSignInput signs a JWS signing input (RFC 7515 section 5.1) with jwx's
-// signer for alg: the standard one, or the registered iya one. key is the
-// key jwx's signer takes (a crypto.Signer).
+// signer for a standard row. key is the key jwx's signer takes (a
+// crypto.Signer). An iya row is signed by signkeys.go, never here.
 func joseSignInput(alg string, key any, input []byte) ([]byte, error) {
 	algorithm, err := joseAlgorithm(alg)
 	if err != nil {
@@ -271,42 +221,87 @@ func joseKeyFits(alg string, key jwk.Key, minBits int) bool {
 		return kty == "EC" && field("crv") == "secp256k1"
 	case "EdDSA", "Ed25519":
 		return kty == "OKP" && field("crv") == "Ed25519"
-	case "HS256", "HS384", "HS512":
-		return kty == "oct"
 	}
 	return kty == "AKP" && field("alg") == alg
 }
 
 // joseVerifyToken verifies a compact JWS with a key from the caller's key
 // reader: a jwk.Key for a standard row is verified by jwx, which parses the
-// token again and checks its protected header; a joseIyaVerifier through
-// jwx's registry; EdDSA on an Ed448 key (which jwx cannot take) with
-// verifyEd448 over the signing input the caller split. It returns the
-// payload octets jwx verified (nil on the Ed448 route, where the caller's own
-// split is the payload), and whether the signature verified.
-func joseVerifyToken(token, alg string, key any, minBits int, input, sig []byte) ([]byte, bool) {
+// token again and checks its protected header; a joseIyaVerifier (an iya
+// row) and EdDSA on an Ed448 key (which jwx cannot take) are verified by
+// sigalgs.go over the token's own signing input, after joseIyaHeader has
+// checked the header. It returns the payload octets that were verified, and
+// whether the signature verified. input and sig are the caller's split of
+// the same token and are not used.
+func joseVerifyToken(token, alg string, key any, minBits int, _, _ []byte) ([]byte, bool) {
 	if !joseStrictSegments(token) {
 		return nil, false
 	}
 	switch pub := key.(type) {
 	case ed448PublicKey:
-		return nil, alg == "EdDSA" && verifyEd448(pub, input, sig)
-	case jwk.Key:
-		if !joseKeyFits(alg, pub, minBits) {
+		if alg != "EdDSA" {
 			return nil, false
 		}
+		return joseVerifyIya(token, alg, func(input, sig []byte) bool {
+			return verifyEd448(pub, input, sig)
+		})
 	case joseIyaVerifier:
 		if jwsProviders[alg].provider != joseIya {
 			return nil, false
 		}
-	default:
+		return joseVerifyIya(token, alg, func(input, sig []byte) bool {
+			return pub.VerifyJOSE(alg, input, sig)
+		})
+	case jwk.Key:
+		if !joseKeyFits(alg, pub, minBits) {
+			return nil, false
+		}
+		payload, err := joseVerifyCompact(token, alg, pub)
+		if err != nil {
+			return nil, false
+		}
+		return payload, true
+	}
+	return nil, false
+}
+
+// joseVerifyIya verifies a compact JWS on an iya row: the protected header is
+// checked as jwx checks a standard one, then verify runs over the signing
+// input. It returns the payload octets.
+func joseVerifyIya(token, alg string, verify func(input, sig []byte) bool) ([]byte, bool) {
+	parts := strings.Split(token, ".")
+	if !joseIyaHeader(parts[0], alg) {
 		return nil, false
 	}
-	payload, err := joseVerifyCompact(token, alg, key)
+	sig, err := base64.RawURLEncoding.Strict().DecodeString(parts[2])
+	if err != nil || !verify([]byte(parts[0]+"."+parts[1]), sig) {
+		return nil, false
+	}
+	payload, err := base64.RawURLEncoding.Strict().DecodeString(parts[1])
 	if err != nil {
 		return nil, false
 	}
 	return payload, true
+}
+
+// joseIyaHeader reports whether a protected header is a JSON object whose
+// alg is alg, with no crit and no b64 (RFC 7797), the checks jwx makes on a
+// standard row.
+func joseIyaHeader(segment, alg string) bool {
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(segment)
+	if err != nil {
+		return false
+	}
+	var header map[string]any
+	if err := json.Unmarshal(raw, &header); err != nil || header == nil {
+		return false
+	}
+	if text, ok := header["alg"].(string); !ok || text != alg {
+		return false
+	}
+	_, crit := header["crit"]
+	_, b64 := header["b64"]
+	return !crit && !b64
 }
 
 // joseStrictSegments reports whether every segment of a compact JWS is

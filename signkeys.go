@@ -32,13 +32,13 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io"
 	"math/big"
 	"strings"
 
 	"github.com/cloudflare/circl/sign/ed448"
 	"github.com/cloudflare/circl/sign/slhdsa"
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
+	secp256k1ecdsa "github.com/decred/dcrd/dcrec/secp256k1/v4/ecdsa"
 )
 
 // The kinds of key the library signs with.
@@ -694,9 +694,9 @@ func jwsHash(alg string) crypto.Hash {
 // sign makes the JWS signature of msg with alg (RFC 7515 section 5.1 signing
 // input) through the JOSE provider (joseprovider.go): jwx's signer for a
 // standard row (RSASSA-PKCS1-v1_5, RSASSA-PSS, ECDSA as fixed-width r || s,
-// ES256K, Ed25519, ML-DSA pure with an empty context), the iya signer
-// registered with jwx for SLH-DSA and the composites (both halves over M'),
-// and Ed448, which jwx cannot take, here.
+// Ed25519, ML-DSA pure with an empty context); this library's own code for
+// ES256K (decred, constant time), Ed448, SLH-DSA and the composites (both
+// halves over M').
 func (k *signingKey) sign(alg string, msg []byte) ([]byte, error) {
 	if !k.fits(alg) {
 		return nil, fmt.Errorf("a %s key cannot sign %s", k.describe(), alg)
@@ -707,7 +707,14 @@ func (k *signingKey) sign(alg string, msg []byte) ([]byte, error) {
 	case keyKindEC:
 		return joseSignInput(alg, k.ec, msg)
 	case keyKindSecp256k1:
-		return joseSignInput(alg, k.k1.ToECDSA(), msg)
+		// decred's constant-time signer, never crypto/ecdsa on a custom
+		// curve (Go's generic path is variable time and is refused in FIPS
+		// 140-3 only mode); jwx verifies ES256K.
+		digest := sha256.Sum256(msg)
+		sig := secp256k1ecdsa.Sign(k.k1, digest[:])
+		r, s := sig.R(), sig.S()
+		rb, sb := r.Bytes(), s.Bytes()
+		return append(rb[:], sb[:]...), nil
 	case keyKindEd25519:
 		return joseSignInput(alg, k.ed, msg)
 	case keyKindEd448:
@@ -716,7 +723,7 @@ func (k *signingKey) sign(alg string, msg []byte) ([]byte, error) {
 		if jwsProviderOf(alg, "") == joseStandard {
 			return joseSignInput(alg, k.akp.mldsa, msg)
 		}
-		return joseSignInput(alg, k.akp, msg)
+		return k.akp.sign(msg)
 	}
 	return nil, errors.New("the key cannot sign")
 }
@@ -731,16 +738,6 @@ func signECDSARaw(key *ecdsa.PrivateKey, digest []byte) ([]byte, error) {
 	r.FillBytes(out[:size])
 	s.FillBytes(out[size:])
 	return out, nil
-}
-
-// Public and Sign make an AKP key the crypto.Signer the iya JWS signer
-// registered with jwx takes (joseprovider.go). Sign signs msg itself.
-func (a *akpPrivate) Public() crypto.PublicKey {
-	return &akpPublicKey{Alg: a.alg, Pub: a.pub}
-}
-
-func (a *akpPrivate) Sign(_ io.Reader, msg []byte, _ crypto.SignerOpts) ([]byte, error) {
-	return a.sign(msg)
 }
 
 func (a *akpPrivate) sign(msg []byte) ([]byte, error) {
