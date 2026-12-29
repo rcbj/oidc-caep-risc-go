@@ -461,7 +461,7 @@ func signingKeyFromJWK(jwk map[string]any) (*signingKey, error) {
 		if value == "" {
 			return nil, fmt.Errorf("the JWK has no %s", name)
 		}
-		raw, err := base64.RawURLEncoding.Strict().DecodeString(value)
+		raw, err := joseDecode(value)
 		if err != nil {
 			return nil, fmt.Errorf("the JWK's %s is not base64url", name)
 		}

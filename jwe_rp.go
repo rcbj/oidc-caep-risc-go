@@ -5,7 +5,6 @@ package oidc
 
 import (
 	"encoding/json"
-	jsonv2 "encoding/json/v2"
 	"strings"
 )
 
@@ -99,8 +98,8 @@ func isSignedCompactJWS(text string) bool {
 	if err != nil {
 		return false
 	}
-	var header map[string]any
-	if jsonv2.Unmarshal(raw, &header) != nil {
+	header, err := joseObject(raw)
+	if err != nil {
 		return false
 	}
 	alg := sprint(header["alg"])

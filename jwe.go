@@ -41,7 +41,6 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/binary"
-	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"hash"
@@ -315,10 +314,10 @@ func decryptJWE(token string, keys []*decryptionKey, opts jweOptions) ([]byte, m
 	if err != nil {
 		return nil, nil, errors.New("the JWE header is not base64url")
 	}
-	var header map[string]any
-	// encoding/json/v2 refuses a duplicate member, so the header this
-	// client checks is the one every provider reads.
-	if err := jsonv2.Unmarshal(headerRaw, &header); err != nil || header == nil {
+	// joseObject refuses a repeated member name and trailing data, so the
+	// header this client checks is the one every provider reads.
+	header, err := joseObject(headerRaw)
+	if err != nil {
 		return nil, nil, errors.New("the JWE header is not a JSON object")
 	}
 	segments := make([][]byte, 4)

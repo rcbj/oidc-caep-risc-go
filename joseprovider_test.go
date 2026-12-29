@@ -453,6 +453,8 @@ func TestJOSEIyaHeaderRefusesDuplicateMembers(t *testing.T) {
 		`{"alg":"SLH-DSA-SHA2-128s","crit":["x"]}`,
 		`{"alg":"SLH-DSA-SHA2-128s","b64":false}`,
 		`["SLH-DSA-SHA2-128s"]`,
+		`{"alg":"SLH-DSA-SHA2-128s"} {}`,
+		`{"alg":"SLH-DSA-SHA2-128s"`,
 	} {
 		if joseIyaHeader(enc([]byte(header)), "SLH-DSA-SHA2-128s") {
 			t.Errorf("the header %s was accepted", header)

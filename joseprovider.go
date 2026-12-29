@@ -37,12 +37,13 @@ package oidc
 // more, crit refused, the error messages) stays in the callers, unchanged.
 
 import (
+	"bytes"
 	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
-	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"strings"
 
@@ -304,9 +305,8 @@ func joseIyaHeader(segment, alg string) bool {
 	if err != nil {
 		return false
 	}
-	// encoding/json/v2 refuses a duplicate member name, as jwx does.
-	var header map[string]any
-	if err := jsonv2.Unmarshal(raw, &header); err != nil || header == nil {
+	header, err := joseObject(raw)
+	if err != nil {
 		return false
 	}
 	if text, ok := header["alg"].(string); !ok || text != alg {
@@ -359,4 +359,50 @@ func joseSecp256k1Key(raw map[string]any) (*secp256k1PublicKey, error) {
 		return nil, err
 	}
 	return secp256k1FromXY(x, y)
+}
+
+// joseObject reads a JSON object whose members are all named once, as jwx
+// requires of a protected header: a duplicate top-level member name is
+// refused (encoding/json keeps the last one silently), and so is anything
+// after the object. It walks the object with json.Decoder's tokens, then
+// unmarshals it.
+func joseObject(raw []byte) (map[string]any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	open, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if delim, ok := open.(json.Delim); !ok || delim != '{' {
+		return nil, errors.New("not a JSON object")
+	}
+	seen := map[string]bool{}
+	for dec.More() {
+		name, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		text, ok := name.(string)
+		if !ok {
+			return nil, errors.New("not a JSON object")
+		}
+		if seen[text] {
+			return nil, errors.New("the member " + text + " is repeated")
+		}
+		seen[text] = true
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("data after the JSON object")
+	}
+	var object map[string]any
+	if err := json.Unmarshal(raw, &object); err != nil || object == nil {
+		return nil, errors.New("not a JSON object")
+	}
+	return object, nil
 }
