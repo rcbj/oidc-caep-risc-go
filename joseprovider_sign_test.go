@@ -7,15 +7,17 @@ package oidc
 // (signkeys.go): saml2-sp-go, oidc-caep-risc-go and gnap-caep-risc-go.
 
 import (
+	"bytes"
+	"math/big"
 	"testing"
 
-	"github.com/lestrrat-go/jwx/v4/jwa"
+	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 )
 
 // Signing with every offered algorithm, the iya ones included, leaves jwx's
-// process-wide registry as it was.
+// process-wide registries holding only what jwx's core registers.
 func TestJOSESigningLeavesTheJWXRegistryAlone(t *testing.T) {
-	before := joseJWXAlgorithms()
+	joseCheckJWXRegistry(t, "before signing")
 	for _, tc := range signingCases {
 		key, err := generateSigningKey(tc.keyAlg)
 		if err != nil {
@@ -25,15 +27,40 @@ func TestJOSESigningLeavesTheJWXRegistryAlone(t *testing.T) {
 			t.Fatalf("sign %s: %v", tc.alg, err)
 		}
 	}
-	if after := joseJWXAlgorithms(); after != before {
-		t.Fatalf("signing changed jwx's registry:\n%s\n%s", before, after)
+	joseCheckJWXRegistry(t, "after signing")
+}
+
+// ES256K is signed by decred's constant-time signer: RFC 6979 deterministic
+// nonces (the same message signs to the same octets) and a low S, which a
+// generic crypto/ecdsa signature on a custom curve gives neither of.
+func TestES256KSignsWithDecred(t *testing.T) {
+	key, err := generateSigningKey("ES256K")
+	if err != nil {
+		t.Fatal(err)
 	}
-	for name, row := range jwsProviders {
-		if row.provider != joseIya {
-			continue
-		}
-		if _, ok := jwa.LookupSignatureAlgorithm(name); ok {
-			t.Errorf("jwx knows the iya row %s", name)
-		}
+	msg := []byte("eyJhbGciOiJFUzI1NksifQ.e30")
+	one, err := key.sign("ES256K", msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	two, err := key.sign("ES256K", msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(one) != 64 || !bytes.Equal(one, two) {
+		t.Fatalf("two ES256K signatures of one message differ (%d octets)", len(one))
+	}
+	half := new(big.Int).Rsh(secp256k1.S256().N, 1)
+	if new(big.Int).SetBytes(one[32:]).Cmp(half) > 0 {
+		t.Fatal("the ES256K signature has a high S")
+	}
+	pub, err := joseSecp256k1Key(map[string]any{
+		"x": key.publicJWK()["x"], "y": key.publicJWK()["y"],
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pub.VerifyJOSE("ES256K", msg, one) {
+		t.Fatal("the ES256K signature does not verify")
 	}
 }

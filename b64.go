@@ -19,7 +19,7 @@ func B64URLDecode(value, what string) ([]byte, error) {
 	}
 	// Strict: unused trailing bits must be zero, so one value has one
 	// encoding.
-	raw, err := base64.RawURLEncoding.Strict().DecodeString(value)
+	raw, err := joseDecode(value)
 	if err != nil {
 		return nil, fmt.Errorf("%s is not base64url", what)
 	}

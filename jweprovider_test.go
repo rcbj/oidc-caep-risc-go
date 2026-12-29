@@ -4,6 +4,7 @@
 package oidc
 
 import (
+	"crypto/ecdh"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/lestrrat-go/jwx/v4/jwa"
+	"github.com/lestrrat-go/jwx/v4/jwe"
 )
 
 // jweHeader is the protected header of a compact JWE.
@@ -249,27 +251,44 @@ func TestJWENonCanonicalBase64urlIsRefused(t *testing.T) {
 	}
 }
 
-// jwxRegistries lists jwx's process-wide algorithm registries.
-func jwxRegistries() string {
+// jwxCoreKeyEncryption and jwxCoreContentEncryption are what jwx v4.9.0's
+// core registers, and all its registries hold here: this library imports no
+// jwx extension module and registers nothing.
+const (
+	jwxCoreKeyEncryption     = "A128GCMKW,A128KW,A192GCMKW,A192KW,A256GCMKW,A256KW,ECDH-ES,ECDH-ES+A128KW,ECDH-ES+A192KW,ECDH-ES+A256KW,HPKE-0-KE,HPKE-1-KE,HPKE-2-KE,HPKE-3-KE,HPKE-4-KE,HPKE-7-KE,PBES2-HS256+A128KW,PBES2-HS384+A192KW,PBES2-HS512+A256KW,RSA-OAEP,RSA-OAEP-256,RSA-OAEP-384,RSA-OAEP-512,RSA1_5,dir"
+	jwxCoreContentEncryption = "A128CBC-HS256,A128GCM,A192CBC-HS384,A192GCM,A256CBC-HS512,A256GCM"
+)
+
+func jwxKeyEncryption() string {
 	var names []string
-	for _, alg := range jwa.SignatureAlgorithms() {
-		names = append(names, "sig:"+alg.String())
-	}
 	for _, alg := range jwa.KeyEncryptionAlgorithms() {
-		names = append(names, "kek:"+alg.String())
-	}
-	for _, alg := range jwa.ContentEncryptionAlgorithms() {
-		names = append(names, "enc:"+alg.String())
+		names = append(names, alg.String())
 	}
 	sort.Strings(names)
 	return strings.Join(names, ",")
 }
 
-// Decrypting, verifying and signing on every row leaves jwx's registries as
-// they were: the iya rows are dispatched before jwx and never written into
-// them, so another jwx user in the program keeps its own algorithms.
+func jwxContentEncryption() string {
+	var names []string
+	for _, alg := range jwa.ContentEncryptionAlgorithms() {
+		names = append(names, alg.String())
+	}
+	sort.Strings(names)
+	return strings.Join(names, ",")
+}
+
+// Decrypting on every row leaves jwx's JWE registries holding exactly what
+// its core registers.
 func TestJWELeavesTheJWXRegistriesAlone(t *testing.T) {
-	before := jwxRegistries()
+	check := func(when string) {
+		if got := jwxKeyEncryption(); got != jwxCoreKeyEncryption {
+			t.Fatalf("%s, jwx's key encryption registry is\n%s\nnot\n%s", when, got, jwxCoreKeyEncryption)
+		}
+		if got := jwxContentEncryption(); got != jwxCoreContentEncryption {
+			t.Fatalf("%s, jwx's content encryption registry is\n%s\nnot\n%s", when, got, jwxCoreContentEncryption)
+		}
+	}
+	check("before decrypting")
 	for _, v := range loadJWEVectors(t) {
 		key, err := newDecryptionKey(v.PrivateJWK)
 		if err != nil {
@@ -277,18 +296,121 @@ func TestJWELeavesTheJWXRegistriesAlone(t *testing.T) {
 		}
 		_, _, _ = decryptJWE(v.JWE, []*decryptionKey{key}, jweOptions{AllowCBC: true})
 	}
-	for _, v := range joseVectors(t) {
-		joseVerifyVector(v)
+	check("after decrypting every vector")
+}
+
+// jweRefusalToken is a five-part JWE whose protected header is header and
+// whose other segments are placeholders.
+func jweRefusalToken(header string) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(header)) + ".AAAA.AAAA.AAAA.AAAA"
+}
+
+// Each refused header is refused before any key is tried, with its own
+// message, whoever the provider of the alg would be.
+func TestJWERefusals(t *testing.T) {
+	jwk, err := GenerateEncryptionKey("RSA-OAEP-256", "k1")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if after := jwxRegistries(); after != before {
-		t.Fatalf("jwx's registries changed:\n%s\n%s", before, after)
+	key, err := newDecryptionKey(jwk)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for alg, row := range jweProviders {
-		if row.provider != joseIya {
+	for _, c := range []struct{ name, header, want string }{
+		{"zip", `{"alg":"RSA-OAEP-256","enc":"A256GCM","zip":"DEF"}`, "compressed JWE (zip) is refused"},
+		{"crit", `{"alg":"RSA-OAEP-256","enc":"A256GCM","crit":["exp"],"exp":1}`, "crit member"},
+		{"RSA1_5", `{"alg":"RSA1_5","enc":"A256GCM"}`, "not one this client decrypts"},
+		{"RSA-OAEP", `{"alg":"RSA-OAEP","enc":"A256GCM"}`, "not one this client decrypts"},
+		{"dir", `{"alg":"dir","enc":"A256GCM"}`, "not one this client decrypts"},
+		{"A256KW", `{"alg":"A256KW","enc":"A256GCM"}`, "not one this client decrypts"},
+		{"A256GCMKW", `{"alg":"A256GCMKW","enc":"A256GCM"}`, "not one this client decrypts"},
+		{"PBES2-HS256+A128KW", `{"alg":"PBES2-HS256+A128KW","enc":"A256GCM","p2s":"AAAA","p2c":1000}`, "not one this client decrypts"},
+		{"PBES2-HS512+A256KW", `{"alg":"PBES2-HS512+A256KW","enc":"A256GCM","p2s":"AAAA","p2c":1000}`, "not one this client decrypts"},
+		{"CBC without allowCbcJwe", `{"alg":"RSA-OAEP-256","enc":"A128CBC-HS256"}`, "allowCbcJwe"},
+		{"duplicate alg", `{"alg":"RSA-OAEP-256","alg":"ML-KEM-768","enc":"A256GCM"}`, "not a JSON object"},
+		{"duplicate enc", `{"alg":"ML-KEM-768","enc":"A256GCM","enc":"A128GCM","ek":"AAAA"}`, "not a JSON object"},
+		{"duplicate ek", `{"alg":"ML-KEM-768","enc":"A256GCM","ek":"AAAA","ek":"AAAB"}`, "not a JSON object"},
+		{"duplicate epk", `{"alg":"ECDH-ES","enc":"A256GCM","epk":{"kty":"EC"},"epk":{"kty":"EC"}}`, "not a JSON object"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, _, err := decryptJWE(jweRefusalToken(c.header), []*decryptionKey{key}, jweOptions{})
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("got %v, want an error containing %q", err, c.want)
+			}
+		})
+	}
+}
+
+// Base64url is the alphabet only: a CR or LF inside a segment (which Go's
+// decoder would otherwise skip) is refused, on a standard row and an iya one.
+func TestJWEEmbeddedNewlineIsRefused(t *testing.T) {
+	rows := map[string]bool{}
+	for _, v := range loadJWEVectors(t) {
+		if !v.valid() {
 			continue
 		}
-		if _, ok := jwa.LookupKeyEncryptionAlgorithm(alg); ok {
-			t.Logf("jwx itself knows %s (its own built-in); it is still opened by this library", alg)
+		key, err := newDecryptionKey(v.PrivateJWK)
+		if err != nil {
+			t.Fatal(err)
 		}
+		parts := strings.Split(v.JWE, ".")
+		for i := range parts {
+			if len(parts[i]) < 2 {
+				continue
+			}
+			for _, nl := range []string{"\n", "\r"} {
+				again := append([]string(nil), parts...)
+				again[i] = parts[i][:1] + nl + parts[i][1:]
+				if _, _, err := decryptJWE(strings.Join(again, "."), []*decryptionKey{key}, jweOptions{AllowCBC: true}); err == nil {
+					t.Errorf("%s: segment %d with an embedded %q decrypted", v.file, i, nl)
+				}
+			}
+			rows[jweProviderOf(v.Alg)] = true
+		}
+		if x, ok := v.PrivateJWK["d"].(string); ok && len(x) > 1 {
+			jwk := map[string]any{}
+			for name, value := range v.PrivateJWK {
+				jwk[name] = value
+			}
+			jwk["d"] = x[:1] + "\n" + x[1:]
+			if _, err := newDecryptionKey(jwk); err == nil {
+				t.Errorf("%s: a key whose d has an embedded newline was accepted", v.file)
+			}
+		}
+	}
+	if !rows[joseStandard] || !rows[joseIya] {
+		t.Fatalf("the check reached only %v", rows)
+	}
+}
+
+// PROBE (logs only): whether jwx core's jwe.Decrypt opens the HPKE-n-KE
+// vectors it has names for. A row moves to standard only when every one of
+// its vectors opens.
+func TestJWEHPKEKEThroughJWXProbe(t *testing.T) {
+	for _, v := range loadJWEVectors(t) {
+		if !strings.HasPrefix(v.Alg, "HPKE-") || !strings.HasSuffix(v.Alg, "-KE") {
+			continue
+		}
+		algorithm, ok := jwa.LookupKeyEncryptionAlgorithm(v.Alg)
+		if !ok {
+			continue
+		}
+		var raw any
+		var err error
+		switch v.PrivateJWK["kty"] {
+		case "EC":
+			raw, err = ecdhPrivateFromJWK(v.PrivateJWK)
+		case "OKP":
+			var d []byte
+			if d, err = jwkBytes(v.PrivateJWK, "d"); err == nil && v.PrivateJWK["crv"] == "X25519" {
+				raw, err = ecdh.X25519().NewPrivateKey(d)
+			}
+		}
+		if raw == nil || err != nil {
+			t.Logf("PROBE %s: no key (%v)", v.file, err)
+			continue
+		}
+		plaintext, err := jwe.Decrypt([]byte(v.JWE), jwe.WithKey(algorithm, raw))
+		t.Logf("PROBE %s valid=%v opened=%v err=%v", v.file, v.valid(), err == nil && string(plaintext) == v.Plaintext, err)
 	}
 }

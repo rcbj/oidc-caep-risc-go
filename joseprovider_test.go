@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -91,6 +92,9 @@ func joseVectorKey(alg string, raw map[string]any) (any, error) {
 				return nil, err
 			}
 			return ed448FromX(x)
+		}
+		if alg == "ES256K" {
+			return joseSecp256k1Key(raw)
 		}
 		return akpFromJWK(raw)
 	}
@@ -176,7 +180,7 @@ func TestJOSEProviderRoutesEveryVector(t *testing.T) {
 // added or moved without updating it.
 func TestJOSEIyaRowsAndWhatTheyWaitFor(t *testing.T) {
 	want := []string{
-		"EdDSA/Ed448", "ML-DSA-44-ES256", "ML-DSA-44-Ed25519", "ML-DSA-65-ES256",
+		"ES256K", "EdDSA/Ed448", "ML-DSA-44-ES256", "ML-DSA-44-Ed25519", "ML-DSA-65-ES256",
 		"ML-DSA-65-ES384", "ML-DSA-65-Ed25519", "ML-DSA-87-ES384", "ML-DSA-87-Ed448",
 		"SLH-DSA-SHA2-128s", "SLH-DSA-SHAKE-128s",
 	}
@@ -304,6 +308,52 @@ func TestJOSENonCanonicalBase64urlIsRefused(t *testing.T) {
 	if !rows[joseStandard] || !rows[joseIya] {
 		t.Fatalf("the check reached only %v", rows)
 	}
+	// Go's decoder skips CR and LF even when strict: a segment with one
+	// inside is not base64url, on either kind of row.
+	newlines := map[string]bool{}
+	for _, v := range joseVectors(t) {
+		if v.Expect != "valid" {
+			continue
+		}
+		crv, _ := v.JWKS.Keys[0]["crv"].(string)
+		provider := jwsProviderOf(v.Alg, crv)
+		parts := strings.Split(v.Token, ".")
+		for i := range parts {
+			if len(parts[i]) < 2 {
+				continue
+			}
+			for _, white := range []string{"\n", "\r"} {
+				again := append([]string(nil), parts...)
+				again[i] = parts[i][:1] + white + parts[i][1:]
+				bad := v
+				bad.Token = strings.Join(again, ".")
+				if joseVerifyVector(bad) {
+					t.Errorf("%s (%s): segment %d with an embedded %q verified", v.file, provider, i, white)
+				}
+				if _, _, err := VerifyCompactJWS(bad.Token, v.JWKS.Keys); err == nil {
+					t.Errorf("%s (%s): the receiver accepted segment %d with an embedded %q", v.file, provider, i, white)
+				}
+			}
+			newlines[provider] = true
+		}
+		for _, member := range []string{"n", "x", "pub"} {
+			text, ok := v.JWKS.Keys[0][member].(string)
+			if !ok || len(text) < 2 {
+				continue
+			}
+			key := map[string]any{}
+			for name, value := range v.JWKS.Keys[0] {
+				key[name] = value
+			}
+			key[member] = text[:1] + "\n" + text[1:]
+			if _, _, err := VerifyCompactJWS(v.Token, []map[string]any{key}); err == nil {
+				t.Errorf("%s: the receiver used a key whose %s has an embedded newline", v.file, member)
+			}
+		}
+	}
+	if !newlines[joseStandard] || !newlines[joseIya] {
+		t.Fatalf("the newline check reached only %v", newlines)
+	}
 	// The same for the key's own members.
 	members := 0
 	for _, v := range joseVectors(t) {
@@ -335,35 +385,94 @@ func TestJOSENonCanonicalBase64urlIsRefused(t *testing.T) {
 	}
 }
 
-// joseJWXAlgorithms is the set of signature algorithms jwx's process-wide
-// registry holds.
-func joseJWXAlgorithms() string {
+// The signature algorithms, curves and key types jwx v4.9.0's core
+// registers by itself (on Go 1.27, with ML-DSA). jwx's registries are
+// process-wide, and this library adds nothing to them: no registration, and
+// none of jwx's extension modules, whose init functions register more.
+var (
+	joseJWXSignatureAlgorithms = "ES256,ES384,ES512,Ed25519,EdDSA,HS256,HS384,HS512,ML-DSA-44,ML-DSA-65,ML-DSA-87,PS256,PS384,PS512,RS256,RS384,RS512,none"
+	joseJWXCurves              = "Ed25519,P-256,P-384,P-521,X25519,X448"
+	joseJWXKeyTypes            = "AKP,EC,OKP,RSA,oct"
+)
+
+func joseSorted[T fmt.Stringer](list []T) string {
 	var names []string
-	for _, alg := range jwa.SignatureAlgorithms() {
-		names = append(names, alg.String())
+	for _, item := range list {
+		names = append(names, item.String())
 	}
 	sort.Strings(names)
 	return strings.Join(names, ",")
 }
 
-// The iya rows are this library's own and are never written into jwx's
-// process-wide registry, so another jwx user in the program (one that
-// imports github.com/jwx-go/compsig/v4, say) keeps its own algorithms, and
-// none of ours appear to it.
-func TestJOSELeavesTheJWXRegistryAlone(t *testing.T) {
-	before := joseJWXAlgorithms()
-	for _, v := range joseVectors(t) {
-		joseVerifyVector(v)
-	}
-	if after := joseJWXAlgorithms(); after != before {
-		t.Fatalf("verifying changed jwx's registry:\n%s\n%s", before, after)
+// joseCheckJWXRegistry fails unless jwx's registries hold exactly what its
+// core registers.
+func joseCheckJWXRegistry(t *testing.T, when string) {
+	t.Helper()
+	for _, c := range []struct{ what, got, want string }{
+		{"signature algorithms", joseSorted(jwa.SignatureAlgorithms()), joseJWXSignatureAlgorithms},
+		{"curves", joseSorted(jwa.EllipticCurveAlgorithms()), joseJWXCurves},
+		{"key types", joseSorted(jwa.KeyTypes()), joseJWXKeyTypes},
+	} {
+		if c.got != c.want {
+			t.Errorf("%s, jwx's %s are %s, not jwx core's %s", when, c.what, c.got, c.want)
+		}
 	}
 	for name, row := range jwsProviders {
 		if row.provider != joseIya {
 			continue
 		}
 		if _, ok := jwa.LookupSignatureAlgorithm(name); ok {
-			t.Errorf("jwx knows the iya row %s", name)
+			t.Errorf("%s, jwx knows the iya row %s", when, name)
 		}
 	}
+}
+
+// The iya rows are this library's own and are never written into jwx's
+// process-wide registries, so another jwx user in the program (one that
+// imports github.com/jwx-go/compsig/v4 or es256k, say) keeps its own
+// registrations, and none of ours appear to it.
+func TestJOSELeavesTheJWXRegistryAlone(t *testing.T) {
+	joseCheckJWXRegistry(t, "before verifying")
+	for _, v := range joseVectors(t) {
+		joseVerifyVector(v)
+	}
+	joseCheckJWXRegistry(t, "after verifying")
+}
+
+// The protected header of an iya row is a JSON object without a duplicate
+// member, as jwx requires of a standard one.
+func TestJOSEIyaHeaderRefusesDuplicateMembers(t *testing.T) {
+	enc := base64.RawURLEncoding.EncodeToString
+	if !joseIyaHeader(enc([]byte(`{"alg":"SLH-DSA-SHA2-128s","kid":"k"}`)), "SLH-DSA-SHA2-128s") {
+		t.Fatal("a plain header was refused")
+	}
+	for _, header := range []string{
+		`{"alg":"SLH-DSA-SHA2-128s","alg":"SLH-DSA-SHA2-128s"}`,
+		`{"alg":"SLH-DSA-SHA2-128s","kid":"a","kid":"b"}`,
+		`{"alg":"RS256","alg":"SLH-DSA-SHA2-128s"}`,
+		`{"alg":"SLH-DSA-SHA2-128s","crit":["x"]}`,
+		`{"alg":"SLH-DSA-SHA2-128s","b64":false}`,
+		`["SLH-DSA-SHA2-128s"]`,
+	} {
+		if joseIyaHeader(enc([]byte(header)), "SLH-DSA-SHA2-128s") {
+			t.Errorf("the header %s was accepted", header)
+		}
+	}
+	// And through a whole iya token: a valid vector whose header gains a
+	// duplicate member is refused.
+	for _, v := range joseVectors(t) {
+		if v.Expect != "valid" || jwsProviders[v.Alg].provider != joseIya {
+			continue
+		}
+		parts := strings.Split(v.Token, ".")
+		raw, _ := base64.RawURLEncoding.DecodeString(parts[0])
+		doubled := strings.Replace(string(raw), "{", `{"alg":"`+v.Alg+`",`, 1)
+		bad := v
+		bad.Token = enc([]byte(doubled)) + "." + parts[1] + "." + parts[2]
+		if joseVerifyVector(bad) {
+			t.Fatalf("%s: a header with a duplicate alg verified", v.file)
+		}
+		return
+	}
+	t.Fatal("no iya vector")
 }

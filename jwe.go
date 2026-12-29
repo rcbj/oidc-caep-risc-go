@@ -25,7 +25,6 @@ package oidc
 // (HPKE-5, HPKE-6) is circl's HPKE.
 
 import (
-	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdh"
@@ -42,7 +41,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"hash"
@@ -128,7 +127,7 @@ func jwkBytes(jwk map[string]any, name string) ([]byte, error) {
 	if text == "" {
 		return nil, fmt.Errorf("the key has no %s", name)
 	}
-	raw, err := base64.RawURLEncoding.Strict().DecodeString(text)
+	raw, err := joseDecode(text)
 	if err != nil {
 		return nil, fmt.Errorf("the key's %s is not base64url", name)
 	}
@@ -310,19 +309,21 @@ func decryptJWE(token string, keys []*decryptionKey, opts jweOptions) ([]byte, m
 	if len(parts) != 5 {
 		return nil, nil, errors.New("the token is not a compact JWE")
 	}
-	strict := base64.RawURLEncoding.Strict()
-	headerRaw, err := strict.DecodeString(parts[0])
+	// joseDecode: the base64url alphabet only, no padding, unused trailing
+	// bits zero.
+	headerRaw, err := joseDecode(parts[0])
 	if err != nil {
 		return nil, nil, errors.New("the JWE header is not base64url")
 	}
 	var header map[string]any
-	dec := json.NewDecoder(bytes.NewReader(headerRaw))
-	if err := dec.Decode(&header); err != nil {
+	// encoding/json/v2 refuses a duplicate member, so the header this
+	// client checks is the one every provider reads.
+	if err := jsonv2.Unmarshal(headerRaw, &header); err != nil || header == nil {
 		return nil, nil, errors.New("the JWE header is not a JSON object")
 	}
 	segments := make([][]byte, 4)
 	for i := 1; i < 5; i++ {
-		if segments[i-1], err = strict.DecodeString(parts[i]); err != nil {
+		if segments[i-1], err = joseDecode(parts[i]); err != nil {
 			return nil, nil, errors.New("a JWE segment is not base64url")
 		}
 	}
@@ -418,7 +419,7 @@ func headerBytes(header map[string]any, name string) ([]byte, error) {
 		}
 		return nil, nil
 	}
-	raw, err := base64.RawURLEncoding.Strict().DecodeString(text)
+	raw, err := joseDecode(text)
 	if err != nil {
 		return nil, errJWEDecrypt
 	}

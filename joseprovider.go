@@ -8,19 +8,25 @@ package oidc
 // gnap-caep-risc-go; change them together). jwsProviders is the one table
 // that says who verifies and signs each JWS algorithm:
 //
-//   - standard: github.com/lestrrat-go/jwx/v4, with its released ES256K
-//     companion github.com/jwx-go/es256k/v4. jwx parses the compact JWS,
-//     checks the protected header (the alg must be the one asked for, crit,
-//     b64), imports the JWK and verifies or signs.
+//   - standard: github.com/lestrrat-go/jwx/v4's core. jwx parses the
+//     compact JWS, checks the protected header (the alg must be the one
+//     asked for, crit, b64), imports the JWK and verifies or signs.
 //   - iya: this library's own code (sigalgs.go, signkeys.go), for the
-//     algorithms no released library supports yet. An iya row is chosen
-//     here before jwx is called, and nothing is registered with jwx: its
-//     algorithm registry is process-wide and a registration silently
-//     replaces another package's (github.com/jwx-go/compsig/v4's, say), so
-//     this library leaves it as every other jwx user in the program expects.
+//     algorithms jwx's core does not support. An iya row is chosen here
+//     before jwx is called. This library registers nothing with jwx and
+//     imports none of its extension modules (github.com/jwx-go/es256k/v4,
+//     compsig, ed448), whose init functions register algorithms, curves,
+//     key types and PEM decoders in jwx's process-wide registries and panic
+//     when another copy has registered first: jwx's registries hold only
+//     what jwx's core puts there, for every jwx user in the program.
 //     joseVerifyToken checks an iya token's protected header the way jwx
-//     does for a standard one (the alg is the one asked for, no crit, no
-//     b64) before sigalgs.go checks the signature.
+//     does for a standard one (the alg is the one asked for, a JSON object
+//     with no duplicate member, no crit, no b64) before sigalgs.go checks
+//     the signature.
+//
+// Every base64url segment and key member is decoded strictly: only the
+// base64url alphabet (no padding, no white space, which Go's decoder
+// otherwise skips) and unused trailing bits zero.
 //
 // Moving an iya row to standard is changing its provider here once the
 // release its pending text names ships and passes the interop vectors;
@@ -34,10 +40,12 @@ import (
 	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
+	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
-	_ "github.com/jwx-go/es256k/v4" // registers ES256K and secp256k1 with jwx
 	"github.com/lestrrat-go/jwx/v4/jwa"
 	"github.com/lestrrat-go/jwx/v4/jwk"
 	"github.com/lestrrat-go/jwx/v4/jws"
@@ -62,6 +70,7 @@ type joseRow struct {
 const (
 	josePendingSLHDSA    = "SLH-DSA (FIPS 205) in github.com/lestrrat-go/jwx/v4 (v4.9.0 has none)"
 	josePendingComposite = "a released, non-experimental github.com/jwx-go/compsig/v4 for draft-ietf-jose-pq-composite-sigs (experimental at jwx v4.9.0)"
+	josePendingES256K    = "jwx core ES256K without a global registration (github.com/jwx-go/es256k/v4 registers ES256K, secp256k1 and PEM decoders process-wide in its init)"
 	josePendingEd448     = "EdDSA (RFC 8037) on an Ed448 key in jwx (github.com/jwx-go/ed448/v4 v4.0.5 registers only the RFC 9864 name Ed448)"
 )
 
@@ -78,7 +87,7 @@ var jwsProviders = map[string]joseRow{
 	"ES256":              {joseStandard, ""},
 	"ES384":              {joseStandard, ""},
 	"ES512":              {joseStandard, ""},
-	"ES256K":             {joseStandard, ""},
+	"ES256K":             {joseIya, josePendingES256K},
 	"EdDSA":              {joseStandard, ""},
 	joseEdDSAEd448:       {joseIya, josePendingEd448},
 	"Ed25519":            {joseStandard, ""},
@@ -146,6 +155,11 @@ func joseStandardKey(raw map[string]any, minBits int) (jwk.Key, error) {
 	for _, name := range members {
 		if value, ok := raw[name]; ok {
 			material[name] = value
+			if text, ok := value.(string); ok && name != "crv" && name != "alg" {
+				if _, err := joseDecode(text); err != nil {
+					return nil, fmt.Errorf("the member %s is not base64url", name)
+				}
+			}
 		}
 	}
 	text, err := json.Marshal(material)
@@ -217,8 +231,6 @@ func joseKeyFits(alg string, key jwk.Key, minBits int) bool {
 		return kty == "EC" && field("crv") == "P-384"
 	case "ES512":
 		return kty == "EC" && field("crv") == "P-521"
-	case "ES256K":
-		return kty == "EC" && field("crv") == "secp256k1"
 	case "EdDSA", "Ed25519":
 		return kty == "OKP" && field("crv") == "Ed25519"
 	}
@@ -273,11 +285,11 @@ func joseVerifyIya(token, alg string, verify func(input, sig []byte) bool) ([]by
 	if !joseIyaHeader(parts[0], alg) {
 		return nil, false
 	}
-	sig, err := base64.RawURLEncoding.Strict().DecodeString(parts[2])
+	sig, err := joseDecode(parts[2])
 	if err != nil || !verify([]byte(parts[0]+"."+parts[1]), sig) {
 		return nil, false
 	}
-	payload, err := base64.RawURLEncoding.Strict().DecodeString(parts[1])
+	payload, err := joseDecode(parts[1])
 	if err != nil {
 		return nil, false
 	}
@@ -288,12 +300,13 @@ func joseVerifyIya(token, alg string, verify func(input, sig []byte) bool) ([]by
 // alg is alg, with no crit and no b64 (RFC 7797), the checks jwx makes on a
 // standard row.
 func joseIyaHeader(segment, alg string) bool {
-	raw, err := base64.RawURLEncoding.Strict().DecodeString(segment)
+	raw, err := joseDecode(segment)
 	if err != nil {
 		return false
 	}
+	// encoding/json/v2 refuses a duplicate member name, as jwx does.
 	var header map[string]any
-	if err := json.Unmarshal(raw, &header); err != nil || header == nil {
+	if err := jsonv2.Unmarshal(raw, &header); err != nil || header == nil {
 		return false
 	}
 	if text, ok := header["alg"].(string); !ok || text != alg {
@@ -313,9 +326,37 @@ func joseStrictSegments(token string) bool {
 		return false
 	}
 	for _, part := range parts {
-		if _, err := base64.RawURLEncoding.Strict().DecodeString(part); err != nil {
+		if _, err := joseDecode(part); err != nil {
 			return false
 		}
 	}
 	return true
+}
+
+// joseB64Alphabet is the base64url alphabet without padding.
+var joseB64Alphabet = regexp.MustCompile(`^[A-Za-z0-9_-]*$`)
+
+// joseDecode decodes base64url strictly: the alphabet only (Go's decoder
+// skips CR and LF, even when strict), no padding, unused trailing bits zero.
+func joseDecode(text string) ([]byte, error) {
+	if !joseB64Alphabet.MatchString(text) {
+		return nil, errors.New("not base64url")
+	}
+	return base64.RawURLEncoding.Strict().DecodeString(text)
+}
+
+// joseSecp256k1Key reads an EC secp256k1 JWK for the iya ES256K row: x and
+// y decoded strictly, the point on the curve.
+func joseSecp256k1Key(raw map[string]any) (*secp256k1PublicKey, error) {
+	xText, _ := raw["x"].(string)
+	yText, _ := raw["y"].(string)
+	x, err := joseDecode(xText)
+	if err != nil {
+		return nil, err
+	}
+	y, err := joseDecode(yText)
+	if err != nil {
+		return nil, err
+	}
+	return secp256k1FromXY(x, y)
 }

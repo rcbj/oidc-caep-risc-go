@@ -15,7 +15,6 @@ import (
 	"hash"
 	"math/big"
 
-	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 	"github.com/lestrrat-go/jwx/v4/jwk"
 	"github.com/lestrrat-go/jwx/v4/jws"
 )
@@ -268,8 +267,9 @@ func VerifySignature(key any, alg string, input, signature []byte) bool {
 		pub, ok := key.(*ecdsa.PublicKey)
 		return ok && algForCurve(pub.Curve) == alg && joseVerifyInput(alg, pub, input, signature)
 	case "es256k":
-		pub, ok := key.(*ecdsa.PublicKey)
-		return ok && pub.Curve == secp256k1.S256() && joseVerifyInput(alg, pub, input, signature)
+		// An iya row (joseprovider.go): sigalgs.go verifies it.
+		pub, ok := key.(*secp256k1PublicKey)
+		return ok && pub.VerifyJOSE(alg, input, signature)
 	case "eddsa":
 		// EdDSA runs the curve the key names (RFC 8037); Ed25519 only Ed25519.
 		switch pub := key.(type) {
@@ -355,7 +355,7 @@ func PublicKeyFromJWK(jwk map[string]any) (any, error) {
 }
 
 // publicFromJWK reads a public JWK. jwx imports the standard keys (RSA, EC on
-// P-256/384/521 and secp256k1, OKP Ed25519) and they are returned as Go's key
+// P-256/384/521, OKP Ed25519) and they are returned as Go's key
 // types (*rsa.PublicKey, *ecdsa.PublicKey, ed25519.PublicKey); an OKP Ed448
 // and every AKP key are read here (sigalgs.go), as the iya verifier and the
 // alg binding need them.
@@ -377,7 +377,15 @@ func publicFromJWK(jwk map[string]any, kty string) (any, error) {
 		}
 	case "EC":
 		crv := sprint(jwk["crv"])
-		size := map[string]int{"P-256": 32, "P-384": 48, "P-521": 66, "secp256k1": 32}[crv]
+		if crv == "secp256k1" {
+			// ES256K is an iya row: the key is read here, never by jwx.
+			key, err := joseSecp256k1Key(jwk)
+			if err != nil {
+				return nil, errCode("signature", "EC coordinate length")
+			}
+			return key, nil
+		}
+		size := map[string]int{"P-256": 32, "P-384": 48, "P-521": 66}[crv]
 		if size == 0 {
 			return nil, errCode("signature", "unknown curve")
 		}
