@@ -122,8 +122,11 @@ type sessionCache struct {
 	// lifetimes are the relying party's, for the expiry the memory store
 	// evicts by first; unset notes none.
 	lifetimes atomic.Pointer[func() (float64, float64)]
-	// sweeping is set while one index sweep runs.
-	sweeping atomic.Bool
+	// sweeping is set while one index sweep runs; sweepQueue is the index
+	// slots that sweep has still to look at, read and written only while
+	// sweeping is held.
+	sweeping   atomic.Bool
+	sweepQueue []string
 }
 
 func newByteCache(store CacheStore, keys CacheKeyProvider) *sessionCache {
@@ -226,8 +229,8 @@ func (c *sessionCache) noteExpiry(slot string, login *Login) {
 	}
 	idle, absolute := (*lifetimes)()
 	at := 0.0
-	if absolute > 0 && login.CreatedAt > 0 {
-		at = login.CreatedAt + absolute
+	if began := lifetimeStart(login); absolute > 0 && began > 0 {
+		at = began + absolute
 	}
 	if idle > 0 && login.LastUsedAt > 0 && (at == 0 || login.LastUsedAt+idle < at) {
 		at = login.LastUsedAt + idle
@@ -519,11 +522,24 @@ func (c *sessionCache) evicted(slot string, value []byte) {
 // pass, and the bound it restores is at least max orphans away from the
 // next one.
 func (c *sessionCache) sweepIndex() {
-	if c.memory == nil || !c.memory.indexOverBackstop() || !c.sweeping.CompareAndSwap(false, true) {
+	if c.memory == nil || !c.sweeping.CompareAndSwap(false, true) {
 		return
 	}
 	defer c.sweeping.Store(false)
-	for _, slot := range c.memory.indexSlotList() {
+	if len(c.sweepQueue) == 0 {
+		if !c.memory.indexOverBackstop() {
+			return
+		}
+		c.sweepQueue = c.memory.indexSlotList()
+	}
+	// At most sweepBatch index slots per call, from where the last call
+	// stopped, so no one sign-in pays for the whole pass.
+	batch := c.sweepQueue
+	if len(batch) > sweepBatch {
+		batch = batch[:sweepBatch]
+	}
+	c.sweepQueue = c.sweepQueue[len(batch):]
+	for _, slot := range batch {
 		data, version, err := c.bytes.Get(slot)
 		if err != nil || data == nil {
 			continue
@@ -552,7 +568,45 @@ func (c *sessionCache) sweepIndex() {
 				continue
 			}
 		}
-		_, _ = c.memory.CompareAndSet(slot, version, next)
+		if wrote, _ := c.memory.CompareAndSet(slot, version, next); !wrote {
+			continue
+		}
+		// A sign-in writes the index, then its session: a slot that was
+		// absent at the read above may hold a session now. Each dropped
+		// slot is read again and put back if it is filed under this one.
+		for _, session := range entry.Slots {
+			if containsString(kept, session) {
+				continue
+			}
+			c.fileAgain(session, slot)
+		}
+	}
+}
+
+// sweepBatch is how many index slots one sweepIndex call looks at.
+var sweepBatch = 1000
+
+// fileAgain puts sessionSlot back in the index slot indexSlot when the
+// session it now holds is filed under it.
+func (c *sessionCache) fileAgain(sessionSlot, indexSlot string) {
+	data, _, err := c.bytes.Get(sessionSlot)
+	if err != nil || data == nil {
+		return
+	}
+	var login Login
+	if c.codec.open(sessionNamespace, sessionSlot, data, &login) != nil {
+		return
+	}
+	for _, input := range indexInputs(&login) {
+		if slot, err := c.codec.slot(indexNamespace, input); err != nil || slot != indexSlot {
+			continue
+		}
+		_ = c.indexUpdate(input, func(current []string) []string {
+			if containsString(current, sessionSlot) {
+				return current
+			}
+			return append(current, sessionSlot)
+		})
 	}
 }
 
@@ -573,11 +627,69 @@ func (c *sessionCache) indexNames(login *Login, slot string) (bool, error) {
 	return true, nil
 }
 
+// lifetimeStart is when a session's absolute lifetime began: its sign-in,
+// or for an entry kept before that was recorded, its first read here.
+func lifetimeStart(login *Login) float64 {
+	if login.CreatedAt > 0 {
+		return login.CreatedAt
+	}
+	return login.FirstSeenAt
+}
+
 // createdBy says whether a session was created at or before notAfter (0:
 // no limit). A session whose creation time is not known counts as created
 // before.
 func createdBy(login *Login, notAfter float64) bool {
 	return notAfter <= 0 || login.CreatedAt <= 0 || login.CreatedAt <= notAfter
+}
+
+// removeCreatedBy deletes the session under id if it was created at or
+// before notAfter, over the version read. An entry this process cannot
+// open with a key it holds is not known to be outside the event, so it is
+// an error to try again, never a success.
+func (c *sessionCache) removeCreatedBy(id string, notAfter float64) error {
+	slot, err := c.slot(id)
+	if err != nil {
+		return err
+	}
+	for attempt := 0; attempt < 8; attempt++ {
+		var login *Login
+		var version string
+		if c.legacy != nil {
+			held, v, err := c.loadSlot(slot)
+			if err != nil {
+				return err
+			}
+			login, version = held, v
+		} else {
+			data, v, err := c.bytes.Get(slot)
+			if err != nil {
+				return err
+			}
+			if data == nil {
+				return nil
+			}
+			var opened Login
+			switch err := c.codec.open(sessionNamespace, slot, data, &opened); err {
+			case nil:
+				login, version = &opened, v
+			case errCacheEntry:
+				_, err := c.swapSlot(slot, v, nil)
+				return err
+			default:
+				return errRevokeUnread
+			}
+		}
+		if login == nil || !createdBy(login, notAfter) {
+			return nil
+		}
+		gone, err := c.dropSession(slot, version, login)
+		if err != nil || gone {
+			return err
+		}
+		// Written meanwhile: read it again.
+	}
+	return errCode("session", "the session changed too often to remove")
 }
 
 // dropSession deletes a session over the version read and, if it was
@@ -588,6 +700,64 @@ func (c *sessionCache) dropSession(slot, version string, login *Login) (bool, er
 		return gone, err
 	}
 	return true, c.indexDrop(login, slot)
+}
+
+// revokeOwnersOf is an account-wide revocation whose subject names only
+// the provider session sid: every session of each person who owns a
+// session filed under sid goes, and then what is left under sid (the
+// sessions with no owner known).
+func (c *sessionCache) revokeOwnersOf(sid string, notAfter float64) (int, error) {
+	if !c.indexed() {
+		return 0, nil
+	}
+	slots, _, _, err := c.indexSlots("sid\x00" + sid)
+	if err != nil {
+		return 0, err
+	}
+	var problem error
+	owners := []string{}
+	for _, slot := range slots {
+		data, _, err := c.bytes.Get(slot)
+		if err != nil {
+			problem = err
+			continue
+		}
+		if data == nil {
+			continue
+		}
+		var login Login
+		switch c.codec.open(sessionNamespace, slot, data, &login) {
+		case nil:
+		case errCacheEntry:
+			continue
+		default:
+			// Its owner is not known here: whoever it is, their other
+			// sessions may be left, so the event is to be tried again.
+			problem = errRevokeUnread
+			continue
+		}
+		if login.SID != sid {
+			continue
+		}
+		owner := ""
+		if login.Subject != "" {
+			owner = "sub\x00" + login.Subject
+		} else if login.Email != "" {
+			owner = "email\x00" + strings.ToLower(login.Email)
+		}
+		if owner != "" && !containsString(owners, owner) {
+			owners = append(owners, owner)
+		}
+	}
+	removed := 0
+	for _, owner := range append(owners, "sid\x00"+sid) {
+		n, err := c.indexRemove(owner, notAfter)
+		removed += n
+		if err != nil && problem == nil {
+			problem = err
+		}
+	}
+	return removed, problem
 }
 
 // errRevokeUnread is a session filed under the subject that this process
@@ -679,13 +849,30 @@ func (c *sessionCache) indexRemove(input string, notAfter float64) (int, error) 
 		// out of the index: each slot taken out is read again, and put
 		// back if it now holds a session of this subject.
 		for slot := range settled {
-			data, _, err := c.bytes.Get(slot)
+			data, version, err := c.bytes.Get(slot)
 			if err != nil || data == nil {
 				continue
 			}
 			var login Login
 			if c.codec.open(sessionNamespace, slot, data, &login) != nil || !containsString(indexInputs(&login), input) {
 				continue
+			}
+			if createdBy(&login, notAfter) {
+				// A sign-in the event covers: it goes, over the version
+				// read, rather than back into the index.
+				gone, err := c.dropSession(slot, version, &login)
+				if err != nil && problem == nil {
+					problem = err
+				}
+				if gone {
+					removed++
+					continue
+				}
+				if err != nil {
+					continue
+				}
+				// Written meanwhile: filed again below, for the next
+				// removal to look at.
 			}
 			if err := c.indexUpdate(input, func(current []string) []string {
 				if containsString(current, slot) {
@@ -921,14 +1108,21 @@ func (rp *RelyingParty) readSession(cache *sessionCache, sessionID string) (*Log
 	now := nowSec()
 	idle, absolute := rp.lifetimes()
 	// CreatedAt is the sign-in time and is never stamped at a read: an
-	// entry written before it was recorded has no absolute lifetime (its
-	// idle timeout still applies), and counts as created before any event
-	// that revokes it.
-	if (absolute > 0 && login.CreatedAt > 0 && now-login.CreatedAt > absolute) || (idle > 0 && login.LastUsedAt > 0 && now-login.LastUsedAt > idle) {
+	// entry written before it was recorded counts as created before any
+	// event that revokes it. Its absolute lifetime counts from FirstSeenAt,
+	// stamped at its first read here.
+	began := lifetimeStart(login)
+	if (absolute > 0 && began > 0 && now-began > absolute) || (idle > 0 && login.LastUsedAt > 0 && now-login.LastUsedAt > idle) {
 		if slot, err := cache.slot(sessionID); err == nil {
 			_, _ = cache.dropSession(slot, version, login)
 		}
 		return nil, "", nil
+	}
+	if login.CreatedAt <= 0 && login.FirstSeenAt <= 0 {
+		login.FirstSeenAt = now
+		login.LastUsedAt = now
+		_, _ = cache.swap(sessionID, version, login)
+		return cache.load(sessionID)
 	}
 	if now-login.LastUsedAt >= lastUsedEvery {
 		login.LastUsedAt = now
@@ -1004,6 +1198,7 @@ func (rp *RelyingParty) SessionAccessToken(sessionID string) (Access, error) {
 		}
 		refreshed.Session = sessionID
 		refreshed.CreatedAt = login.CreatedAt
+		refreshed.FirstSeenAt = login.FirstSeenAt
 		refreshed.LastUsedAt = nowSec()
 		return rp.writeRefreshed(cache, sessionID, version, spent, refreshed)
 	}
@@ -1079,15 +1274,7 @@ func (rp *RelyingParty) removeSessionCreatedBy(sessionID string, notAfter float6
 	}
 	unlock := rp.lockSession(sessionID)
 	defer unlock()
-	cache := rp.sessionCache()
-	login, _, err := cache.load(sessionID)
-	if err != nil {
-		return errCause("session", "the session store could not be read: "+err.Error(), err)
-	}
-	if login == nil || !createdBy(login, notAfter) {
-		return nil
-	}
-	if err := cache.remove(sessionID); err != nil {
+	if err := rp.sessionCache().removeCreatedBy(sessionID, notAfter); err != nil {
 		return errCause("session", "the session store could not remove the session: "+err.Error(), err)
 	}
 	return nil
@@ -1112,7 +1299,9 @@ func (rp *RelyingParty) RemoveSession(sessionID string) error {
 // Shared Signals subject names: those of the provider session sid when it
 // is given (falling back, unless onlySession, to the subject's when none is
 // filed under it), else every session of the subject sub, else of the
-// address email. It answers how many it removed. The receiver calls it once
+// address email. Given only sid and not onlySession, it removes every
+// session of each person who owns a session filed under sid, then what is
+// left under sid. It answers how many it removed. The receiver calls it once
 // it is given this relying party; an application may too. With an
 // application SessionStore, which keeps no index, it removes nothing.
 func (rp *RelyingParty) RevokeCachedSessions(sid, sub, email string, onlySession bool) (int, error) {
@@ -1125,6 +1314,9 @@ func (rp *RelyingParty) revokeCreatedBy(sid, sub, email string, onlySession bool
 	cache := rp.sessionCache()
 	if !cache.indexed() {
 		return 0, nil
+	}
+	if sid != "" && !onlySession && sub == "" && email == "" {
+		return cache.revokeOwnersOf(sid, notAfter)
 	}
 	if sid != "" {
 		removed, err := cache.indexRemove("sid\x00"+sid, notAfter)

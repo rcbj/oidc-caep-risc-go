@@ -995,6 +995,36 @@ func (r *SignalsReceiver) cacheFailed(jti string, ops []cacheRevocation, cause e
 	return fmtErr("ssf", "the session cache could not be updated for this SET")
 }
 
+type expiredRetry struct {
+	jti      string
+	ops      []cacheRevocation
+	attempts int
+}
+
+// expireRetryingLocked gives up on SETs that first failed more than
+// cacheRetryLimit ago and were not delivered again, at most limit of them
+// from the oldest: their removals join the local list, and they are logged
+// once the lock is released.
+func (r *SignalsReceiver) expireRetryingLocked(limit int) []expiredRetry {
+	var out []expiredRetry
+	for checked := 0; checked < limit && len(r.retryOrder) > 0; checked++ {
+		jti := r.retryOrder[0]
+		pending := r.retrying[jti]
+		if pending != nil && time.Since(pending.first) < cacheRetryLimit {
+			break
+		}
+		r.retryOrder = r.retryOrder[1:]
+		if pending == nil {
+			// Taken or given up on already.
+			continue
+		}
+		delete(r.retrying, jti)
+		r.giveUpLocked(jti, pending.ops)
+		out = append(out, expiredRetry{jti: jti, ops: pending.ops, attempts: pending.attempts})
+	}
+	return out
+}
+
 // giveUpLocked keeps a SET's removals locally and remembers its jti, so a
 // later delivery of it is refused rather than taken again.
 func (r *SignalsReceiver) giveUpLocked(jti string, ops []cacheRevocation) {
@@ -1041,6 +1071,7 @@ func (r *SignalsReceiver) keepLocallyLocked(ops []cacheRevocation) {
 // ones not tried.
 func (r *SignalsReceiver) reapplyLocalRetries() {
 	r.mu.Lock()
+	expired := r.expireRetryingLocked(localRetryBatchSize)
 	n := len(r.localRetries)
 	if n > localRetryBatchSize {
 		n = localRetryBatchSize
@@ -1049,6 +1080,9 @@ func (r *SignalsReceiver) reapplyLocalRetries() {
 	r.localRetries = append([]cacheRevocation(nil), r.localRetries[n:]...)
 	r.mu.Unlock()
 	if len(batch) == 0 {
+		for _, one := range expired {
+			r.logGiveUp(one.jti, one.ops, one.attempts, "no delivery of it succeeded within "+cacheRetryLimit.String())
+		}
 		return
 	}
 	deadline := time.Now().Add(localRetryBudget)
@@ -1077,6 +1111,9 @@ func (r *SignalsReceiver) reapplyLocalRetries() {
 	}
 	waiting := len(r.localRetries)
 	r.mu.Unlock()
+	for _, one := range expired {
+		r.logGiveUp(one.jti, one.ops, one.attempts, "no delivery of it succeeded within "+cacheRetryLimit.String())
+	}
 	if tell {
 		r.log.Warn(fmt.Sprintf("ssf: %d kept session cache removals are waiting; each poll retries at most %d of them or for %s", waiting, localRetryBatchSize, localRetryBudget))
 	}
@@ -1153,7 +1190,31 @@ func (r *SignalsReceiver) sessionsFor(eventType string, subject map[string]strin
 		return r.index.ByEmail(subject["email"])
 	}
 	if subject["idpSession"] != "" {
-		return r.index.ByIDPSession(subject["idpSession"])
+		// An account-wide event that names only a provider session ends
+		// every session of the people who own the sessions filed under
+		// it; only when no owner is known, the sessions of that sid.
+		found := r.index.find(r.index.key("i", subject["idpSession"]))
+		seen := map[string]bool{}
+		out := []string{}
+		for _, owner := range found {
+			person, email := stringOf(owner["person"]), stringOf(owner["email"])
+			if person == "" && email == "" {
+				continue
+			}
+			for _, id := range localIDsOf(r.index.sessionsNaming(person, email)) {
+				if !seen[id] {
+					seen[id] = true
+					out = append(out, id)
+				}
+			}
+		}
+		for _, id := range localIDsOf(found) {
+			if !seen[id] {
+				seen[id] = true
+				out = append(out, id)
+			}
+		}
+		return out
 	}
 	return []string{}
 }

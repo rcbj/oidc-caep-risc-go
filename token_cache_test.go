@@ -1630,3 +1630,234 @@ func TestTokenCacheOldEventIsPastTheBound(t *testing.T) {
 		t.Fatal("a recent SET was not left for redelivery")
 	}
 }
+
+// An account-wide event whose subject names only a provider session ends
+// every session of the person who owns it; with no owner known, only that
+// sid's; session-revoked still ends only the one session.
+func TestTokenCacheAccountEventNamingOnlyASidEndsThePerson(t *testing.T) {
+	stub := startProvider(t)
+	rp := mustCreate(t, stub.config(nil))
+	cache := rp.sessionCache()
+	put := func(id string, login *Login) {
+		slot, _ := cache.slot(id)
+		if err := cache.indexAdd(login, slot); err != nil {
+			t.Fatal(err)
+		}
+		if err := cache.save(id, login); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reset := func() {
+		put("a1", &Login{Subject: "alice", SID: "s1", AccessToken: "a1", LastUsedAt: nowSec()})
+		put("a2", &Login{Subject: "alice", SID: "s2", AccessToken: "a2", LastUsedAt: nowSec()})
+		put("b1", &Login{Subject: "bob", SID: "s3", AccessToken: "b1", LastUsedAt: nowSec()})
+		put("n1", &Login{SID: "s9", AccessToken: "n1", LastUsedAt: nowSec()})
+	}
+	held := func() string {
+		var out []string
+		for _, id := range []string{"a1", "a2", "b1", "n1"} {
+			if login, _ := rp.Session(id); login != nil {
+				out = append(out, id)
+			}
+		}
+		return strings.Join(out, ",")
+	}
+	reset()
+	if removed, err := rp.RevokeCachedSessions("s1", "", "", false); err != nil || removed != 2 {
+		t.Fatalf("removed %d (%v), want alice's two", removed, err)
+	}
+	if got := held(); got != "b1,n1" {
+		t.Fatalf("held %s, want b1,n1", got)
+	}
+	if removed, err := rp.RevokeCachedSessions("s9", "", "", false); err != nil || removed != 1 {
+		t.Fatalf("removed %d (%v), want the sid's one", removed, err)
+	}
+	reset()
+	if removed, err := rp.RevokeCachedSessions("s1", "", "", true); err != nil || removed != 1 {
+		t.Fatalf("session-revoked removed %d (%v), want one", removed, err)
+	}
+	if got := held(); got != "a2,b1,n1" {
+		t.Fatalf("held %s, want a2,b1,n1", got)
+	}
+
+	r := &SignalsReceiver{index: NewSessionIndex(0)}
+	r.index.Add(map[string]any{"local_id": "l1", "person": "alice", "idp_session": "s1"})
+	r.index.Add(map[string]any{"local_id": "l2", "person": "alice", "idp_session": "s2"})
+	r.index.Add(map[string]any{"local_id": "l3", "person": "bob", "idp_session": "s3"})
+	r.index.Add(map[string]any{"local_id": "l9", "person": "", "idp_session": "s9"})
+	for _, tc := range []struct{ event, sid, want string }{
+		{Event["accountDisabled"], "s1", "l1,l2"},
+		{Event["accountDisabled"], "s9", "l9"},
+		{Event["sessionRevoked"], "s1", "l1"},
+	} {
+		got := r.sessionsFor(tc.event, map[string]string{"idpSession": tc.sid})
+		sort.Strings(got)
+		if strings.Join(got, ",") != tc.want {
+			t.Errorf("%s %s: %v, want %s", tc.event, tc.sid, got, tc.want)
+		}
+	}
+}
+
+// A session this process cannot open (a key it does not hold) is not
+// removed, and the removal is an error to try again, never a success.
+func TestTokenCacheUnreadableSessionRemovalIsRetryable(t *testing.T) {
+	store := NewMemoryCacheStore(0)
+	k1, k2, index := randomKey(t), randomKey(t), randomKey(t)
+	stub := startProvider(t)
+	rp := mustCreate(t, stub.config(nil))
+	rp.SetCacheStore(store, staticKeys(t, map[string][]byte{"k1": k1}, "k1", index))
+	ahead := newByteCache(store, staticKeys(t, map[string][]byte{"k1": k1, "k2": k2}, "k2", index))
+	_ = ahead.save("x1", &Login{Subject: "alice", AccessToken: "x1"})
+	if err := rp.removeSessionCreatedBy("x1", nowSec()); err == nil {
+		t.Fatal("a session that could not be read was reported removed")
+	}
+	if got, _, _ := ahead.load("x1"); got == nil {
+		t.Fatal("the unreadable session was removed")
+	}
+}
+
+// casHook runs once before the first CompareAndSet on an index slot:
+// a sign-in landing between a revocation's read and its index write.
+type casHook struct {
+	*MemoryCacheStore
+	once sync.Once
+	hook func()
+}
+
+func (c *casHook) CompareAndSet(slot, version string, value []byte) (bool, error) {
+	if strings.HasPrefix(slot, indexNamespace+"/") && c.hook != nil {
+		c.once.Do(c.hook)
+	}
+	return c.MemoryCacheStore.CompareAndSet(slot, version, value)
+}
+
+// A session saved while a revocation settled its slot is removed if the
+// event covers it, and filed again if it was created after.
+func TestTokenCachePutBackRemovesACoveredSignIn(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		created float64
+		held    bool
+	}{{"covered", nowSec() - 600, false}, {"after", nowSec() + 600, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := startProvider(t)
+			rp := mustCreate(t, stub.config(nil))
+			store := &casHook{MemoryCacheStore: NewMemoryCacheStore(0)}
+			rp.SetCacheStore(store, staticKeys(t, map[string][]byte{"k": randomKey(t)}, "k", randomKey(t)))
+			cache := rp.sessionCache()
+			login := &Login{Subject: "alice", AccessToken: "x", CreatedAt: tc.created, LastUsedAt: nowSec()}
+			slot, _ := cache.slot("x")
+			if err := cache.indexAdd(login, slot); err != nil {
+				t.Fatal(err)
+			}
+			store.once = sync.Once{}
+			store.hook = func() { _ = cache.save("x", login) }
+			removed, err := cache.indexRemove("sub\x00alice", nowSec())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if held, _ := rp.Session("x"); (held != nil) != tc.held || (removed == 1) == tc.held {
+				t.Fatalf("held %v, removed %d", held != nil, removed)
+			}
+			if tc.held {
+				slots, _, _, _ := cache.indexSlots("sub\x00alice")
+				if !containsString(slots, slot) {
+					t.Fatal("a sign-in after the event was not filed again")
+				}
+			}
+		})
+	}
+}
+
+// The backstop sweep looks at sweepBatch index slots per call, and a
+// session slot a sign-in filed meanwhile is put back.
+func TestTokenCacheSweepIsIncrementalAndFilesAgain(t *testing.T) {
+	saved := sweepBatch
+	sweepBatch = 4
+	t.Cleanup(func() { sweepBatch = saved })
+	stub := startProvider(t)
+	rp := mustCreate(t, stub.config(nil))
+	store := NewMemoryCacheStore(2)
+	rp.SetCacheStore(store, staticKeys(t, map[string][]byte{"k": randomKey(t)}, "k", randomKey(t)))
+	cache := rp.sessionCache()
+	for i := 0; i < 12; i++ {
+		login := &Login{Subject: fmt.Sprint("ghost-", i), SID: fmt.Sprint("gs-", i), Email: fmt.Sprint("g", i, "@example.com")}
+		slot, _ := cache.slot(fmt.Sprint("g", i))
+		_ = cache.indexAdd(login, slot)
+	}
+	count := func() int {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		return store.indexes
+	}
+	cache.sweepIndex()
+	if got := count(); got != 32 {
+		t.Fatalf("%d index slots after one call, want 36-4", got)
+	}
+	for i := 0; i < 20 && count() > 0; i++ {
+		cache.sweepIndex()
+	}
+	if got := count(); got != 0 {
+		t.Fatalf("%d index slots left after the sweep", got)
+	}
+	// fileAgain: a slot dropped from an index while its session was being
+	// saved goes back.
+	login := &Login{Subject: "alice", AccessToken: "a", LastUsedAt: nowSec()}
+	_ = cache.save("a1", login)
+	slot, _ := cache.slot("a1")
+	indexSlot, _ := cache.codec.slot(indexNamespace, "sub\x00alice")
+	cache.fileAgain(slot, indexSlot)
+	if slots, _, _, _ := cache.indexSlots("sub\x00alice"); !containsString(slots, slot) {
+		t.Fatal("the session was not filed again")
+	}
+}
+
+// An entry kept without a creation time gets FirstSeenAt at its first
+// read; its absolute lifetime counts from then, and an event still counts
+// it as created before.
+func TestTokenCacheFirstSeenAtStartsTheLifetime(t *testing.T) {
+	stub := startProvider(t)
+	rp := mustCreate(t, stub.config(map[string]any{"sessionAbsoluteLifetimeSec": 3600}))
+	cache := rp.sessionCache()
+	old := &Login{Subject: "alice", AccessToken: "a", LastUsedAt: nowSec()}
+	slot, _ := cache.slot("old")
+	_ = cache.indexAdd(old, slot)
+	_ = cache.save("old", old)
+	held, err := rp.Session("old")
+	if err != nil || held == nil || held.FirstSeenAt <= 0 || held.CreatedAt != 0 {
+		t.Fatalf("first read: %+v %v", held, err)
+	}
+	if removed, err := rp.revokeCreatedBy("", "alice", "", false, nowSec()-600); err != nil || removed != 1 {
+		t.Fatalf("FirstSeenAt made the entry one created after the event: %d %v", removed, err)
+	}
+	expired := &Login{Subject: "bob", AccessToken: "b", FirstSeenAt: nowSec() - 3700, LastUsedAt: nowSec()}
+	_ = cache.save("expired", expired)
+	if held, _ := rp.Session("expired"); held != nil {
+		t.Fatal("an entry past its lifetime from FirstSeenAt was held")
+	}
+}
+
+// A SET that first failed more than cacheRetryLimit ago and was never
+// delivered again is given up on at the next poll.
+func TestTokenCacheUndeliveredRetryIsGivenUp(t *testing.T) {
+	log := &errorLog{}
+	r := &SignalsReceiver{log: log}
+	op := cacheRevocation{event: Event["accountDisabled"], subject: map[string]string{"person": "p"}, revoke: true}
+	r.retrying = map[string]*cacheRetry{
+		"old":   {first: time.Now().Add(-cacheRetryLimit - time.Minute), ops: []cacheRevocation{op}, attempts: 1},
+		"fresh": {first: time.Now(), ops: []cacheRevocation{op}, attempts: 1},
+	}
+	r.retryOrder = []string{"gone", "old", "fresh"}
+	r.reapplyLocalRetries()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, past := r.pastBound["old"]; !past || r.retrying["old"] != nil {
+		t.Fatal("the old SET was not given up on")
+	}
+	if r.retrying["fresh"] == nil {
+		t.Fatal("the fresh SET was given up on")
+	}
+	if len(log.errors) != 1 {
+		t.Fatalf("%d errors logged, want 1", len(log.errors))
+	}
+}

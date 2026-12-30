@@ -52,6 +52,11 @@ type Login struct {
 	// timeout and absolute lifetime; 0 outside the cache.
 	CreatedAt  float64
 	LastUsedAt float64
+	// FirstSeenAt is, for an entry kept without CreatedAt (written before
+	// it was recorded), when this cache first read it: its absolute
+	// lifetime counts from then. It never makes the entry one an event
+	// created after.
+	FirstSeenAt float64
 }
 
 // AuthorizeOptions are the optional Authentication Request parameters.
