@@ -753,7 +753,14 @@ func TestSessionCache(t *testing.T) {
 	sets := strings.Join(store.sets, ",")
 	dels := strings.Join(store.dels, ",")
 	store.mu.Unlock()
-	if !strings.HasPrefix(sets, "app-session-1,") || !strings.Contains(dels, "app-session-3") || !strings.Contains(dels, "app-session-1") {
+	// An application store is keyed by a hash of the session identifier,
+	// never by the identifier.
+	one, _ := cacheCodec{}.slot(sessionNamespace, "app-session-1")
+	three, _ := cacheCodec{}.slot(sessionNamespace, "app-session-3")
+	if strings.Contains(sets+dels, "app-session") {
+		t.Fatalf("the store saw a raw session identifier: sets %s dels %s", sets, dels)
+	}
+	if !strings.HasPrefix(sets, one+",") || !strings.Contains(dels, three) || !strings.Contains(dels, one) {
 		t.Fatalf("the replaced store was not used: sets %s dels %s", sets, dels)
 	}
 }

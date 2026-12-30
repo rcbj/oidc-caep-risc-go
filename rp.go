@@ -47,6 +47,20 @@ type Login struct {
 	Scope             string
 	// Session is the session-cache handle (CompleteSession), or "".
 	Session string
+	// CreatedAt and LastUsedAt are the session cache's record of when the
+	// sign-in was kept and last read (seconds since 1970), for the idle
+	// timeout and absolute lifetime; 0 outside the cache.
+	CreatedAt  float64
+	LastUsedAt float64
+	// FirstSeenAt is, for an entry kept without CreatedAt (written before
+	// it was recorded), when this cache first read it: its absolute
+	// lifetime counts from then. It never makes the entry one an event
+	// created after.
+	FirstSeenAt float64
+	// Generation marks one sign-in: set once when it is kept (or, for an
+	// entry kept before it existed, at its first read), and kept by every
+	// later write of the same session (a read's touch, a refresh).
+	Generation string
 }
 
 // AuthorizeOptions are the optional Authentication Request parameters.
@@ -116,6 +130,9 @@ type RelyingParty struct {
 	ccSet        bool
 	nonces       map[string]string
 	store        SessionStore
+	cache        *sessionCache
+	log          Logger
+	warnedPlain  bool
 	sessionLocks map[string]*sessionLock
 	embedded     embeddedPEP
 }
@@ -240,7 +257,8 @@ func Create(config map[string]any) (*RelyingParty, error) {
 			return nil, err
 		}
 	}
-	return &RelyingParty{
+	memory := NewMemorySessionStore()
+	rp := &RelyingParty{
 		config:       config,
 		metadata:     metadata,
 		key:          key,
@@ -250,9 +268,12 @@ func Create(config map[string]any) (*RelyingParty, error) {
 		embedded:     embedded,
 		usedCodes:    map[string]float64{},
 		nonces:       map[string]string{},
-		store:        NewMemorySessionStore(),
+		store:        memory,
+		cache:        memory.cache,
 		sessionLocks: map[string]*sessionLock{},
-	}, nil
+	}
+	memory.cache.setLifetimes(rp.lifetimes)
+	return rp, nil
 }
 
 // dpopFor is the DPoP key under the dpop setting, or nil when no proofs are
@@ -854,6 +875,19 @@ func (rp *RelyingParty) rememberCode(code string) error {
 	}
 	rp.usedCodes[key] = now
 	return nil
+}
+
+// verifiedEmail is the sign-in's address when its claims say the provider
+// verified it (email_verified true), else "": an address is filed and
+// matched only then, so an unverified one never names another person.
+func verifiedEmail(login *Login) string {
+	if login == nil || login.Email == "" {
+		return ""
+	}
+	if verified, _ := login.Claims["email_verified"].(bool); !verified {
+		return ""
+	}
+	return login.Email
 }
 
 func loginFrom(tokens tokenResponse, claims map[string]any) *Login {
