@@ -162,6 +162,21 @@ type cacheEnvelope struct {
 	Kid   string `json:"kid"`
 	Nonce string `json:"nonce"`
 	CT    string `json:"ct"`
+	// Gen is a session's sign-in marker (Login.Generation), in the clear
+	// and bound into the additional data: it says which sign-in the entry
+	// is without opening it, so a removal past the retry bound can delete
+	// an entry no key here opens only if it is still that sign-in.
+	Gen string `json:"gen,omitempty"`
+}
+
+// envelopeGen is the sign-in marker of a stored entry, read without
+// opening it; "" when it has none.
+func envelopeGen(data []byte) string {
+	var env cacheEnvelope
+	if json.Unmarshal(data, &env) != nil {
+		return ""
+	}
+	return env.Gen
 }
 
 // cacheCodec turns entries into what a store holds and back. keys nil is an
@@ -189,9 +204,15 @@ func (c cacheCodec) slot(namespace, id string) (string, error) {
 	return namespace + "/" + base64.RawURLEncoding.EncodeToString(sum), nil
 }
 
-func cacheAAD(namespace, slot, kid string) []byte {
+func cacheAAD(namespace, slot, kid, gen string) []byte {
+	parts := []string{cacheAADLabel, namespace, slot, kid}
+	if gen != "" {
+		// Only an entry that carries a marker binds one, so entries
+		// written before the marker existed still open.
+		parts = append(parts, gen)
+	}
 	var out []byte
-	for _, part := range []string{cacheAADLabel, namespace, slot, kid} {
+	for _, part := range parts {
 		out = binary.BigEndian.AppendUint32(out, uint32(len(part)))
 		out = append(out, part...)
 	}
@@ -231,12 +252,17 @@ func (c cacheCodec) seal(namespace, slot string, value any) ([]byte, error) {
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, err
 	}
-	ct := aead.Seal(nil, nonce, plain, cacheAAD(namespace, slot, kid))
+	gen := ""
+	if login, ok := value.(*Login); ok && login != nil {
+		gen = login.Generation
+	}
+	ct := aead.Seal(nil, nonce, plain, cacheAAD(namespace, slot, kid, gen))
 	return json.Marshal(cacheEnvelope{
 		V:     1,
 		Kid:   kid,
 		Nonce: base64.RawURLEncoding.EncodeToString(nonce),
 		CT:    base64.RawURLEncoding.EncodeToString(ct),
+		Gen:   gen,
 	})
 }
 
@@ -286,7 +312,7 @@ func (c cacheCodec) open(namespace, slot string, data []byte, into any) error {
 	if err1 != nil || err2 != nil || len(nonce) != aead.NonceSize() {
 		return errCacheEntry
 	}
-	plain, err := aead.Open(nil, nonce, ct, cacheAAD(namespace, slot, env.Kid))
+	plain, err := aead.Open(nil, nonce, ct, cacheAAD(namespace, slot, env.Kid, env.Gen))
 	if err != nil {
 		return errCacheEntry
 	}

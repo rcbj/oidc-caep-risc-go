@@ -4,6 +4,8 @@
 package oidc
 
 import (
+	"crypto/rand"
+	"encoding/base64"
 	"errors"
 	"strings"
 	"sync"
@@ -677,7 +679,7 @@ func (c *sessionCache) removeCreatedBy(id string, notAfter float64) error {
 				_, err := c.swapSlot(slot, v, nil)
 				return err
 			default:
-				return errRevokeUnread
+				return &unreadError{entries: []unreadEntry{{slot: slot, gen: envelopeGen(data)}}}
 			}
 		}
 		if login == nil || !createdBy(login, notAfter) {
@@ -715,6 +717,7 @@ func (c *sessionCache) revokeOwnersOf(sid string, notAfter float64) (int, error)
 		return 0, err
 	}
 	var problem error
+	var unread []unreadEntry
 	owners := []string{}
 	for _, slot := range slots {
 		data, _, err := c.bytes.Get(slot)
@@ -733,7 +736,7 @@ func (c *sessionCache) revokeOwnersOf(sid string, notAfter float64) (int, error)
 		default:
 			// Its owner is not known here: whoever it is, their other
 			// sessions may be left, so the event is to be tried again.
-			problem = errRevokeUnread
+			unread = append(unread, unreadEntry{slot: slot, gen: envelopeGen(data)})
 			continue
 		}
 		if login.SID != sid {
@@ -750,14 +753,123 @@ func (c *sessionCache) revokeOwnersOf(sid string, notAfter float64) (int, error)
 		}
 	}
 	removed := 0
+	problem = withUnread(problem, unread)
 	for _, owner := range append(owners, "sid\x00"+sid) {
 		n, err := c.indexRemove(owner, notAfter)
 		removed += n
-		if err != nil && problem == nil {
-			problem = err
-		}
+		problem = mergeRevokeErr(problem, err)
 	}
 	return removed, problem
+}
+
+// unreadEntry is a session slot a removal could not open, with the
+// sign-in marker it carried then.
+type unreadEntry struct {
+	slot, gen string
+}
+
+// unreadError is a removal that found sessions it could not open (a key
+// this process does not hold, a provider that failed), and perhaps another
+// error as well. It is errRevokeUnread to errors.Is; entries are what a
+// removal past the retry bound may delete (removeMarked).
+type unreadError struct {
+	entries []unreadEntry
+	other   error
+}
+
+func (e *unreadError) Error() string {
+	if e.other != nil {
+		return e.other.Error() + "; " + errRevokeUnread.Error()
+	}
+	return errRevokeUnread.Error()
+}
+
+func (e *unreadError) Is(target error) bool { return target == errRevokeUnread }
+
+func (e *unreadError) Unwrap() error { return e.other }
+
+// withUnread adds the sessions that could not be opened to problem.
+func withUnread(problem error, unread []unreadEntry) error {
+	if len(unread) == 0 {
+		return problem
+	}
+	return mergeRevokeErr(problem, &unreadError{entries: unread})
+}
+
+// mergeRevokeErr is both removals' errors as one: every unread entry, and
+// the first other error.
+func mergeRevokeErr(a, b error) error {
+	if a == nil {
+		return b
+	}
+	if b == nil {
+		return a
+	}
+	var entries []unreadEntry
+	var other error
+	for _, err := range []error{a, b} {
+		var unread *unreadError
+		if errors.As(err, &unread) {
+			entries = append(entries, unread.entries...)
+			if other == nil {
+				other = unread.other
+			}
+		} else if other == nil {
+			other = err
+		}
+	}
+	if len(entries) == 0 {
+		return other
+	}
+	return &unreadError{entries: entries, other: other}
+}
+
+// removeMarked deletes, over the version read, a slot that still holds the
+// sign-in it held when a removal could not open it (the same marker); a
+// newer sign-in there, or an entry with no marker, is kept.
+func (c *sessionCache) removeMarked(entry unreadEntry) error {
+	if entry.gen == "" || c.legacy != nil {
+		return nil
+	}
+	for attempt := 0; attempt < 8; attempt++ {
+		data, version, err := c.bytes.Get(entry.slot)
+		if err != nil {
+			return err
+		}
+		if data == nil || envelopeGen(data) != entry.gen {
+			return nil
+		}
+		gone, err := c.swapSlot(entry.slot, version, nil)
+		if err != nil || gone {
+			// Its index entries are left: no key here opens it to find
+			// them, and every removal checks a session before it acts.
+			return err
+		}
+	}
+	return errCode("session", "the session changed too often to remove")
+}
+
+// removeMarked is removeMarked for each entry; the first error is returned.
+func (rp *RelyingParty) removeMarked(entries []unreadEntry) error {
+	cache := rp.sessionCache()
+	var first error
+	for _, entry := range entries {
+		if err := cache.removeMarked(entry); err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
+}
+
+// newGeneration is a fresh sign-in marker.
+func newGeneration() string {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		// crypto/rand does not fail on a supported platform; were it to,
+		// the session has no marker and is never removed by one.
+		return ""
+	}
+	return base64.RawURLEncoding.EncodeToString(b)
 }
 
 // errRevokeUnread is a session filed under the subject that this process
@@ -783,6 +895,7 @@ func (c *sessionCache) indexRemove(input string, notAfter float64) (int, error) 
 	}
 	removed := 0
 	var problem error
+	var unread []unreadEntry
 	settled := map[string]bool{}
 	for _, slot := range slots {
 		for attempt := 0; attempt < 8; attempt++ {
@@ -803,7 +916,7 @@ func (c *sessionCache) indexRemove(input string, notAfter float64) (int, error) 
 				break
 			}
 			if openErr != nil {
-				problem = errRevokeUnread
+				unread = append(unread, unreadEntry{slot: slot, gen: envelopeGen(data)})
 				break
 			}
 			if !containsString(indexInputs(&login), input) {
@@ -884,7 +997,7 @@ func (c *sessionCache) indexRemove(input string, notAfter float64) (int, error) 
 			}
 		}
 	}
-	return removed, problem
+	return removed, withUnread(problem, unread)
 }
 
 type sessionLock struct {
@@ -1033,6 +1146,7 @@ func (rp *RelyingParty) CompleteSession(query map[string]string, txn *Transactio
 	login.Session = sessionID
 	now := nowSec()
 	login.CreatedAt, login.LastUsedAt = now, now
+	login.Generation = newGeneration()
 	cache := rp.sessionCache()
 	slot, err := cache.slot(sessionID)
 	if err != nil {
@@ -1118,8 +1232,13 @@ func (rp *RelyingParty) readSession(cache *sessionCache, sessionID string) (*Log
 		}
 		return nil, "", nil
 	}
-	if login.CreatedAt <= 0 && login.FirstSeenAt <= 0 {
-		login.FirstSeenAt = now
+	if (login.CreatedAt <= 0 && login.FirstSeenAt <= 0) || login.Generation == "" {
+		if login.CreatedAt <= 0 && login.FirstSeenAt <= 0 {
+			login.FirstSeenAt = now
+		}
+		if login.Generation == "" {
+			login.Generation = newGeneration()
+		}
 		login.LastUsedAt = now
 		_, _ = cache.swap(sessionID, version, login)
 		return cache.load(sessionID)
@@ -1199,6 +1318,7 @@ func (rp *RelyingParty) SessionAccessToken(sessionID string) (Access, error) {
 		refreshed.Session = sessionID
 		refreshed.CreatedAt = login.CreatedAt
 		refreshed.FirstSeenAt = login.FirstSeenAt
+		refreshed.Generation = login.Generation
 		refreshed.LastUsedAt = nowSec()
 		return rp.writeRefreshed(cache, sessionID, version, spent, refreshed)
 	}

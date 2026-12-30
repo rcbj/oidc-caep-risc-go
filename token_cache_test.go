@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -1859,5 +1860,77 @@ func TestTokenCacheUndeliveredRetryIsGivenUp(t *testing.T) {
 	}
 	if len(log.errors) != 1 {
 		t.Fatalf("%d errors logged, want 1", len(log.errors))
+	}
+}
+
+// Within the bound, a session filed under the person that this process
+// cannot open is not deleted and the removal fails. Past the bound, the
+// retry deletes the entries captured at the first failure that still
+// carry the same sign-in marker; a newer sign-in in the slot is kept.
+func TestTokenCachePastTheBoundRemovesOnlyTheSameSignIn(t *testing.T) {
+	store := NewMemoryCacheStore(0)
+	k1, k2, index := randomKey(t), randomKey(t), randomKey(t)
+	stub := startProvider(t)
+	rp := mustCreate(t, stub.config(nil))
+	rp.SetCacheStore(store, staticKeys(t, map[string][]byte{"k1": k1}, "k1", index))
+	ahead := newByteCache(store, staticKeys(t, map[string][]byte{"k1": k1, "k2": k2}, "k2", index))
+	put := func(id, gen string) string {
+		login := &Login{Subject: "alice", AccessToken: id, Generation: gen, LastUsedAt: nowSec()}
+		slot, _ := ahead.slot(id)
+		_ = ahead.save(id, login)
+		return slot
+	}
+	put("x1", "gen-1")
+	put("x2", "gen-2")
+	if gen := envelopeGen(func() []byte { s, _ := ahead.slot("x1"); d, _, _ := store.Get(s); return d }()); gen != "gen-1" {
+		t.Fatalf("the envelope carries marker %q", gen)
+	}
+	log := &errorLog{}
+	r := &SignalsReceiver{cache: rp, client: rp, log: log}
+	op := cacheRevocation{event: Event["accountDisabled"], localIDs: []string{"x1", "x2"}, notAfter: nowSec()}
+	left, err := r.apply(op)
+	if err == nil || !errors.Is(err, errRevokeUnread) || len(left.captured) != 2 {
+		t.Fatalf("within the bound: %v, %d captured", err, len(left.captured))
+	}
+	for _, id := range []string{"x1", "x2"} {
+		if got, _, _ := ahead.load(id); got == nil {
+			t.Fatalf("%s was deleted within the bound", id)
+		}
+	}
+	// x2 is signed in again meanwhile: a newer marker in the same slot.
+	put("x2", "gen-3")
+	past := withCaptured([]cacheRevocation{*left}, left.captured)[0]
+	if rest, err := r.apply(past); err != nil {
+		t.Fatalf("past the bound: %v %+v", err, rest)
+	}
+	if got, _, _ := ahead.load("x1"); got != nil {
+		t.Fatal("the captured sign-in was kept past the bound")
+	}
+	if got, _, _ := ahead.load("x2"); got == nil || got.Generation != "gen-3" {
+		t.Fatal("a newer sign-in was deleted past the bound")
+	}
+}
+
+// A sign-in gets a marker, a touch and a refresh keep it, and an entry
+// kept without one gets one at its first read.
+func TestTokenCacheSignInMarkerIsKept(t *testing.T) {
+	stub := startProvider(t)
+	rp := mustCreate(t, stub.config(nil))
+	login := signInAs(t, rp, "alice", "a1")
+	held, _ := rp.Session("a1")
+	if held == nil || held.Generation == "" || (login.Generation != "" && login.Generation != held.Generation) {
+		t.Fatalf("sign-in marker %+v", held)
+	}
+	cache := rp.sessionCache()
+	stale, version, _ := cache.load("a1")
+	stale.LastUsedAt = nowSec() - 3600
+	_, _ = cache.swap("a1", version, stale)
+	touched, _ := rp.Session("a1")
+	if touched == nil || touched.Generation != held.Generation {
+		t.Fatal("a touch changed the marker")
+	}
+	_ = cache.save("old", &Login{Subject: "bob", AccessToken: "b", LastUsedAt: nowSec()})
+	if old, _ := rp.Session("old"); old == nil || old.Generation == "" {
+		t.Fatal("an entry kept without a marker did not get one at its first read")
 	}
 }

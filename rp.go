@@ -57,6 +57,10 @@ type Login struct {
 	// lifetime counts from then. It never makes the entry one an event
 	// created after.
 	FirstSeenAt float64
+	// Generation marks one sign-in: set once when it is kept (or, for an
+	// entry kept before it existed, at its first read), and kept by every
+	// later write of the same session (a read's touch, a refresh).
+	Generation string
 }
 
 // AuthorizeOptions are the optional Authentication Request parameters.

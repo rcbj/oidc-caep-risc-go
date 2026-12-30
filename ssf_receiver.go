@@ -6,6 +6,7 @@ package oidc
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -791,6 +792,7 @@ func (r *SignalsReceiver) handle(jti, token string) error {
 				r.Untrack(localID)
 				if err := r.removeLocal(localID, notAfter); err != nil {
 					op.localIDs = append(op.localIDs, localID)
+					op.captured = capturedFrom(op.captured, err)
 					failure = err
 					continue
 				}
@@ -802,7 +804,7 @@ func (r *SignalsReceiver) handle(jti, token string) error {
 			}
 		}
 		if err := r.revokeCached(eventType, subject, notAfter); err != nil {
-			failed = append(failed, cacheRevocation{event: eventType, subject: subject, revoke: true, notAfter: notAfter})
+			failed = append(failed, cacheRevocation{event: eventType, subject: subject, revoke: true, notAfter: notAfter, captured: capturedFrom(nil, err)})
 			failure = err
 		}
 		if ends && len(toEnd) > 0 {
@@ -864,12 +866,47 @@ type cacheRevocation struct {
 	// notAfter is the latest creation time (Unix seconds) of a session
 	// this removal ends: the event's iat, or its arrival, plus the skew.
 	notAfter float64
+	// captured are the sessions the first failed attempt could not open,
+	// with their sign-in markers. pastBound is set once the SET is given
+	// up on: each attempt then deletes those that still carry the same
+	// marker, and no longer fails over a session it cannot open.
+	captured  []unreadEntry
+	pastBound bool
+}
+
+// capturedFrom adds to entries the sessions err could not open.
+func capturedFrom(entries []unreadEntry, err error) []unreadEntry {
+	var unread *unreadError
+	if !errors.As(err, &unread) {
+		return entries
+	}
+	for _, entry := range unread.entries {
+		known := false
+		for _, held := range entries {
+			if held == entry {
+				known = true
+				break
+			}
+		}
+		if !known {
+			entries = append(entries, entry)
+		}
+	}
+	return entries
+}
+
+// onlyUnread says whether err is only sessions that could not be opened.
+func onlyUnread(err error) bool {
+	var unread *unreadError
+	return errors.As(err, &unread) && unread.other == nil
 }
 
 type cacheRetry struct {
 	first    time.Time
 	attempts int
 	ops      []cacheRevocation
+	// captured is what the first failure could not open.
+	captured []unreadEntry
 }
 
 // retryableSET is a SET to leave unacknowledged, so that the transmitter
@@ -884,12 +921,23 @@ func (e *retryableSET) Error() string {
 
 // apply makes one removal, answering what is still left to do.
 func (r *SignalsReceiver) apply(op cacheRevocation) (*cacheRevocation, error) {
-	left := cacheRevocation{event: op.event, subject: op.subject, notAfter: op.notAfter, ended: op.ended}
+	left := cacheRevocation{event: op.event, subject: op.subject, notAfter: op.notAfter, ended: op.ended, captured: op.captured, pastBound: op.pastBound}
 	var failure error
+	if op.pastBound && len(op.captured) > 0 {
+		// Past the bound: what the first failure could not open goes if
+		// it is still the same sign-in, by compare-and-set; a newer
+		// sign-in in the slot is kept.
+		if err := r.removeMarked(op.captured); err != nil {
+			failure = err
+		}
+	}
 	var removed []string
 	for _, localID := range op.localIDs {
-		if err := r.removeLocal(localID, op.notAfter); err != nil {
+		if err := r.removeLocal(localID, op.notAfter); err != nil && !(op.pastBound && onlyUnread(err)) {
 			left.localIDs = append(left.localIDs, localID)
+			if !op.pastBound {
+				left.captured = capturedFrom(left.captured, err)
+			}
 			failure = err
 			continue
 		}
@@ -901,8 +949,11 @@ func (r *SignalsReceiver) apply(op cacheRevocation) (*cacheRevocation, error) {
 		r.tellEnded(told.JTI, told)
 	}
 	if op.revoke {
-		if err := r.revokeCached(op.event, op.subject, op.notAfter); err != nil {
+		if err := r.revokeCached(op.event, op.subject, op.notAfter); err != nil && !(op.pastBound && onlyUnread(err)) {
 			left.revoke = true
+			if !op.pastBound {
+				left.captured = capturedFrom(left.captured, err)
+			}
 			failure = err
 		}
 	}
@@ -941,13 +992,18 @@ func (r *SignalsReceiver) cacheFailed(jti string, ops []cacheRevocation, cause e
 	}
 	if _, past := r.pastBound[jti]; past {
 		// Evicted from the map, or given up on, before: past the bound.
-		r.keepLocallyLocked(ops)
+		r.keepLocallyLocked(withCaptured(ops, nil))
 		r.mu.Unlock()
 		return fmtErr("ssf", "the session cache could not be updated for this SET")
 	}
 	pending := r.retrying[jti]
 	if pending == nil {
 		pending = &cacheRetry{first: time.Now()}
+		for _, op := range ops {
+			for _, entry := range op.captured {
+				pending.captured = capturedFrom(pending.captured, &unreadError{entries: []unreadEntry{entry}})
+			}
+		}
 		// The map of first failures is bounded: the oldest SET in it is
 		// given up on to make room, as if past the limit.
 		for len(r.retrying) >= maxCacheRetries && len(r.retryOrder) > 0 {
@@ -955,7 +1011,7 @@ func (r *SignalsReceiver) cacheFailed(jti string, ops []cacheRevocation, cause e
 			r.retryOrder = r.retryOrder[1:]
 			if evicted := r.retrying[oldest]; evicted != nil {
 				delete(r.retrying, oldest)
-				r.giveUpLocked(oldest, evicted.ops)
+				r.giveUpLocked(oldest, withCaptured(evicted.ops, evicted.captured))
 				r.logGiveUp(oldest, evicted.ops, evicted.attempts, "too many SETs are waiting for the session cache")
 			}
 		}
@@ -988,7 +1044,7 @@ func (r *SignalsReceiver) cacheFailed(jti string, ops []cacheRevocation, cause e
 		return &retryableSET{cause: cause}
 	}
 	delete(r.retrying, jti)
-	r.giveUpLocked(jti, ops)
+	r.giveUpLocked(jti, withCaptured(ops, pending.captured))
 	attempts := pending.attempts
 	r.mu.Unlock()
 	r.logGiveUp(jti, ops, attempts, cause.Error())
@@ -1019,10 +1075,38 @@ func (r *SignalsReceiver) expireRetryingLocked(limit int) []expiredRetry {
 			continue
 		}
 		delete(r.retrying, jti)
-		r.giveUpLocked(jti, pending.ops)
+		r.giveUpLocked(jti, withCaptured(pending.ops, pending.captured))
 		out = append(out, expiredRetry{jti: jti, ops: pending.ops, attempts: pending.attempts})
 	}
 	return out
+}
+
+// withCaptured is ops given up on: each is past the bound and carries
+// what the first failure could not open (or, with none recorded, what its
+// own last attempt could not).
+func withCaptured(ops []cacheRevocation, captured []unreadEntry) []cacheRevocation {
+	out := make([]cacheRevocation, 0, len(ops))
+	for _, op := range ops {
+		op.pastBound = true
+		if captured != nil {
+			op.captured = captured
+		}
+		out = append(out, op)
+	}
+	return out
+}
+
+// removeMarked deletes the captured sessions that still carry their
+// marker, through the relying party that holds the cache.
+func (r *SignalsReceiver) removeMarked(entries []unreadEntry) error {
+	rp := r.cache
+	if rp == nil {
+		rp = r.client
+	}
+	if rp == nil {
+		return nil
+	}
+	return rp.removeMarked(entries)
 }
 
 // giveUpLocked keeps a SET's removals locally and remembers its jti, so a
