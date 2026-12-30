@@ -472,8 +472,12 @@ func sessionIsSubject(sess *session, subject map[string]string) bool {
 	if email == "" {
 		return false
 	}
-	if strings.ToLower(sess.Login.Email) == email {
+	// An address is matched only when it was verified.
+	if verified, _ := sess.Login.Claims["email_verified"].(bool); verified && strings.ToLower(sess.Login.Email) == email {
 		return true
+	}
+	if verified, _ := sess.Userinfo["email_verified"].(bool); !verified {
+		return false
 	}
 	if held, ok := sess.Userinfo["email"].(string); ok && strings.ToLower(held) == email {
 		return true
