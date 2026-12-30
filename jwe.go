@@ -14,8 +14,8 @@ package oidc
 // cryptographic failure is the same error (errJWEDecrypt).
 //
 // decryptJWE is the policy; who opens the JWE is jweprovider.go's table:
-// jwx for RSA-OAEP-256 and ECDH-ES(+A*KW), the code below for ML-KEM and
-// HPKE (the iya rows).
+// jwx for RSA-OAEP-256, ECDH-ES(+A*KW) and HPKE-0/1/2/3/7-KE, the code below
+// for ML-KEM and the other HPKE suites (the iya rows).
 //
 // Go's crypto/hpke provides DHKEM(P-256/384/521, X25519), ML-KEM-768/1024 and
 // the MLKEM768-X25519 (X-Wing), MLKEM768-P256 and MLKEM1024-P384 hybrids with
