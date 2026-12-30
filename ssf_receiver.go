@@ -104,12 +104,18 @@ type SignalsReceiver struct {
 	// retrying holds, by jti, the cache removals of a SET that failed and
 	// is left unacknowledged for the transmitter to deliver again;
 	// localRetries the removals of SETs given up on, re-applied each poll.
-	retrying     map[string]*cacheRetry
-	localRetries []cacheRevocation
-	handlers     map[string][]func(SignalEvent)
-	inflight     *flight
-	stop         chan struct{}
-	done         chan struct{}
+	retrying map[string]*cacheRetry
+	// removeLocalHook, when set by a test, replaces the removal of a local
+	// session from the cache.
+	removeLocalHook func(localID string, notAfter float64) error
+	retryOrder      []string
+	pastBound       map[string]struct{}
+	pastOrder       []string
+	localRetries    []cacheRevocation
+	handlers        map[string][]func(SignalEvent)
+	inflight        *flight
+	stop            chan struct{}
+	done            chan struct{}
 }
 
 func NewSignalsReceiver(transmitter string, onEnd func([]string, SignalEvent), opts ReceiverOptions) (*SignalsReceiver, error) {
@@ -717,12 +723,27 @@ func (r *SignalsReceiver) handle(jti, token string) error {
 	}
 	r.mu.Lock()
 	pending := r.retrying[jti]
+	_, past := r.pastBound[jti]
 	r.mu.Unlock()
+	if past {
+		// Given up on already, its removals kept here: refused again.
+		return fmtErr("ssf", "the session cache could not be updated for this SET")
+	}
 	if pending != nil {
 		// Delivered again after a cache removal failed: the rest of the
 		// SET (ending local sessions, the handlers) has been done; only
 		// the removals are tried again.
 		return r.retryCache(jti, pending.ops)
+	}
+	// A removal, now or retried later, ends only sessions created by the
+	// time of the event (its iat, or its arrival) and a minute of skew: a
+	// sign-in after the event is not one it names.
+	// The earlier of the two, so that a SET claiming a time in the future
+	// cannot reach sessions created after it arrived. Retries keep this
+	// first value.
+	notAfter := nowSec() + revocationSkewSec
+	if iat, ok := asFloat(payload["iat"]); ok && iat > 0 && iat+revocationSkewSec < notAfter {
+		notAfter = iat + revocationSkewSec
 	}
 	var failed []cacheRevocation
 	var failure error
@@ -754,35 +775,39 @@ func (r *SignalsReceiver) handle(jti, token string) error {
 		if txn, ok := payload["txn"].(string); ok {
 			event.Txn = txn
 		}
+		// The library's own removals run first, so that an application
+		// callback that throws cannot leave them undone; the callback then
+		// finds the sessions already removed.
+		// When one removal fails after others succeeded, the callback is
+		// told of the ones removed (they have left the index, so a
+		// redelivery would never name them), and the rest are retried; a
+		// retry that removes them tells the callback of those.
+		toEnd := sessions
 		if ends {
-			func() {
-				defer func() {
-					if recovered := recover(); recovered != nil {
-						r.log.Error(fmt.Sprintf("ssf: onEndSessions threw for %s (SET %s is still acknowledged): %v", eventType, jti, recovered))
-						event.Ended = false
-					}
-				}()
-				r.onEnd(event.Sessions, event)
-			}()
-			if event.Ended {
-				op := cacheRevocation{event: eventType}
-				for _, localID := range sessions {
-					r.Untrack(localID)
-					if r.client != nil {
-						if err := r.client.RemoveSession(localID); err != nil {
-							op.localIDs = append(op.localIDs, localID)
-							failure = err
-						}
-					}
+			op := cacheRevocation{event: eventType, notAfter: notAfter, ended: event}
+			var removed []string
+			for _, localID := range sessions {
+				r.Untrack(localID)
+				if err := r.removeLocal(localID, notAfter); err != nil {
+					op.localIDs = append(op.localIDs, localID)
+					failure = err
+					continue
 				}
-				if len(op.localIDs) > 0 {
-					failed = append(failed, op)
-				}
+				removed = append(removed, localID)
+			}
+			if len(op.localIDs) > 0 {
+				failed = append(failed, op)
+				toEnd = removed
 			}
 		}
-		if err := r.revokeCached(eventType, subject); err != nil {
-			failed = append(failed, cacheRevocation{event: eventType, subject: subject, revoke: true})
+		if err := r.revokeCached(eventType, subject, notAfter); err != nil {
+			failed = append(failed, cacheRevocation{event: eventType, subject: subject, revoke: true, notAfter: notAfter})
 			failure = err
+		}
+		if ends && len(toEnd) > 0 {
+			told := event
+			told.Sessions = append([]string(nil), toEnd...)
+			r.tellEnded(jti, told)
 		}
 		r.mu.Lock()
 		handlers := append([]func(SignalEvent){}, r.handlers[eventType]...)
@@ -810,17 +835,34 @@ func (r *SignalsReceiver) handle(jti, token string) error {
 // removals are kept here instead.
 const cacheRetryLimit = 15 * time.Minute
 
-// maxCacheRetries bounds both the SETs being retried and the removals kept
-// locally.
-const maxCacheRetries = 1000
+// maxCacheRetries bounds the SETs being retried, the SETs given up on, and
+// the removals kept locally. A variable only so that a test can lower it.
+var maxCacheRetries = 10000
+
+// The removals kept locally are retried at each poll within this budget,
+// starting where the last poll stopped.
+var (
+	localRetryBatchSize = 100
+	localRetryBudget    = 2 * time.Second
+)
+
+// revocationSkewSec is how long after an event's time a session may have
+// been created and still be one the event ends.
+const revocationSkewSec = 60.0
 
 // cacheRevocation is one removal to make again: the cached sessions of a
 // subject, or the cache entries of local sessions already ended.
 type cacheRevocation struct {
+	// ended is the event as the callback saw it, for telling it of the
+	// local sessions a retry removes.
+	ended    SignalEvent
 	event    string
 	subject  map[string]string
 	revoke   bool
 	localIDs []string
+	// notAfter is the latest creation time (Unix seconds) of a session
+	// this removal ends: the event's iat, or its arrival, plus the skew.
+	notAfter float64
 }
 
 type cacheRetry struct {
@@ -841,19 +883,24 @@ func (e *retryableSET) Error() string {
 
 // apply makes one removal, answering what is still left to do.
 func (r *SignalsReceiver) apply(op cacheRevocation) (*cacheRevocation, error) {
-	left := cacheRevocation{event: op.event, subject: op.subject}
+	left := cacheRevocation{event: op.event, subject: op.subject, notAfter: op.notAfter, ended: op.ended}
 	var failure error
+	var removed []string
 	for _, localID := range op.localIDs {
-		if r.client == nil {
-			break
-		}
-		if err := r.client.RemoveSession(localID); err != nil {
+		if err := r.removeLocal(localID, op.notAfter); err != nil {
 			left.localIDs = append(left.localIDs, localID)
 			failure = err
+			continue
 		}
+		removed = append(removed, localID)
+	}
+	if len(removed) > 0 {
+		told := op.ended
+		told.Sessions = removed
+		r.tellEnded(told.JTI, told)
 	}
 	if op.revoke {
-		if err := r.revokeCached(op.event, op.subject); err != nil {
+		if err := r.revokeCached(op.event, op.subject, op.notAfter); err != nil {
 			left.revoke = true
 			failure = err
 		}
@@ -891,63 +938,153 @@ func (r *SignalsReceiver) cacheFailed(jti string, ops []cacheRevocation, cause e
 	if r.retrying == nil {
 		r.retrying = map[string]*cacheRetry{}
 	}
+	if _, past := r.pastBound[jti]; past {
+		// Evicted from the map, or given up on, before: past the bound.
+		r.keepLocallyLocked(ops)
+		r.mu.Unlock()
+		return fmtErr("ssf", "the session cache could not be updated for this SET")
+	}
 	pending := r.retrying[jti]
 	if pending == nil {
 		pending = &cacheRetry{first: time.Now()}
+		// The map of first failures is bounded: the oldest SET in it is
+		// given up on to make room, as if past the limit.
+		for len(r.retrying) >= maxCacheRetries && len(r.retryOrder) > 0 {
+			oldest := r.retryOrder[0]
+			r.retryOrder = r.retryOrder[1:]
+			if evicted := r.retrying[oldest]; evicted != nil {
+				delete(r.retrying, oldest)
+				r.giveUpLocked(oldest, evicted.ops)
+				r.logGiveUp(oldest, evicted.ops, evicted.attempts, "too many SETs are waiting for the session cache")
+			}
+		}
+		r.retryOrder = append(r.retryOrder, jti)
+		if len(r.retryOrder) > 2*maxCacheRetries {
+			kept := r.retryOrder[:0]
+			for _, one := range r.retryOrder {
+				if r.retrying[one] != nil || one == jti {
+					kept = append(kept, one)
+				}
+			}
+			r.retryOrder = kept
+		}
 	}
 	pending.attempts++
 	pending.ops = ops
-	full := r.retrying[jti] == nil && len(r.retrying) >= maxCacheRetries
-	if !full && time.Since(pending.first) < cacheRetryLimit {
+	if time.Since(pending.first) < cacheRetryLimit {
 		r.retrying[jti] = pending
 		r.mu.Unlock()
 		return &retryableSET{cause: cause}
 	}
 	delete(r.retrying, jti)
-	r.keepLocallyLocked(ops)
+	r.giveUpLocked(jti, ops)
 	attempts := pending.attempts
 	r.mu.Unlock()
+	r.logGiveUp(jti, ops, attempts, cause.Error())
+	return fmtErr("ssf", "the session cache could not be updated for this SET")
+}
+
+// giveUpLocked keeps a SET's removals locally and remembers its jti, so a
+// later delivery of it is refused rather than taken again.
+func (r *SignalsReceiver) giveUpLocked(jti string, ops []cacheRevocation) {
+	if r.pastBound == nil {
+		r.pastBound = map[string]struct{}{}
+	}
+	if _, known := r.pastBound[jti]; !known {
+		r.pastBound[jti] = struct{}{}
+		r.pastOrder = append(r.pastOrder, jti)
+		for len(r.pastOrder) > maxCacheRetries {
+			delete(r.pastBound, r.pastOrder[0])
+			r.pastOrder = r.pastOrder[1:]
+		}
+	}
+	r.keepLocallyLocked(ops)
+}
+
+func (r *SignalsReceiver) logGiveUp(jti string, ops []cacheRevocation, attempts int, cause string) {
 	events := make([]string, 0, len(ops))
 	for _, op := range ops {
 		events = append(events, op.event)
 	}
-	r.log.Error(fmt.Sprintf("ssf: SET %s (%s): the session cache was not updated after %d attempts; the SET is refused and the removal is kept here and tried at every poll: %v", jti, strings.Join(events, ", "), attempts, cause))
-	return fmtErr("ssf", "the session cache could not be updated for this SET")
+	r.log.Error(fmt.Sprintf("ssf: SET %s (%s): the session cache was not updated after %d attempts; the SET is refused and the removal is kept here and tried at every poll: %s", jti, strings.Join(events, ", "), attempts, cause))
 }
 
 func (r *SignalsReceiver) keepLocallyLocked(ops []cacheRevocation) {
 	r.localRetries = append(r.localRetries, ops...)
 	if over := len(r.localRetries) - maxCacheRetries; over > 0 {
+		dropped := r.localRetries[:over]
 		r.localRetries = append([]cacheRevocation(nil), r.localRetries[over:]...)
+		events := make([]string, 0, len(dropped))
+		for _, op := range dropped {
+			events = append(events, op.event)
+		}
+		// Logged under the receiver's lock: the logger is the
+		// application's, and is not expected to call back in.
+		r.log.Error(fmt.Sprintf("ssf: %d kept session cache removals were dropped, the oldest first, because the list is full (%s)", over, strings.Join(events, ", ")))
 	}
 }
 
-// reapplyLocalRetries tries every kept removal again, keeping what still
-// fails.
+// reapplyLocalRetries tries kept removals again, at most localRetryBatchSize
+// of them or for localRetryBudget, from the front of the list; what is
+// tried and still fails goes to the back, so the next poll starts with the
+// ones not tried.
 func (r *SignalsReceiver) reapplyLocalRetries() {
 	r.mu.Lock()
-	ops := r.localRetries
-	r.localRetries = nil
+	n := len(r.localRetries)
+	if n > localRetryBatchSize {
+		n = localRetryBatchSize
+	}
+	batch := append([]cacheRevocation(nil), r.localRetries[:n]...)
+	r.localRetries = append([]cacheRevocation(nil), r.localRetries[n:]...)
 	r.mu.Unlock()
-	if len(ops) == 0 {
+	if len(batch) == 0 {
 		return
 	}
-	var left []cacheRevocation
-	for _, op := range ops {
+	deadline := time.Now().Add(localRetryBudget)
+	var left, untried []cacheRevocation
+	for i, op := range batch {
+		if time.Now().After(deadline) {
+			untried = batch[i:]
+			break
+		}
 		if rest, err := r.apply(op); err != nil {
 			left = append(left, *rest)
 		}
 	}
 	r.mu.Lock()
-	r.keepLocallyLocked(left)
+	r.localRetries = append(append(untried, r.localRetries...), left...)
 	r.mu.Unlock()
+}
+
+// removeLocal removes a local session the event ends from the relying
+// party's cache, when the receiver has one; a test can replace it.
+func (r *SignalsReceiver) removeLocal(localID string, notAfter float64) error {
+	if r.removeLocalHook != nil {
+		return r.removeLocalHook(localID, notAfter)
+	}
+	if r.client == nil {
+		return nil
+	}
+	return r.client.removeSessionCreatedBy(localID, notAfter)
+}
+
+// tellEnded calls the application's onEndSessions after the library's own
+// removals; a callback that panics is logged, and the SET is still
+// acknowledged.
+func (r *SignalsReceiver) tellEnded(jti string, event SignalEvent) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			r.log.Error(fmt.Sprintf("ssf: onEndSessions threw for %s (SET %s is still acknowledged): %v", event.Type, jti, recovered))
+		}
+	}()
+	r.onEnd(event.Sessions, event)
 }
 
 // revokeCached removes the session cache entries an event names, through
 // the store, whether or not the event ends local sessions (endOn): a
 // credential or claims change leaves the application's own session alone,
 // and its next SessionAccessToken signs in again.
-func (r *SignalsReceiver) revokeCached(eventType string, subject map[string]string) error {
+func (r *SignalsReceiver) revokeCached(eventType string, subject map[string]string, notAfter float64) error {
 	if r.cache == nil || !containsString(CacheRevocationEvents, eventType) {
 		return nil
 	}
@@ -959,7 +1096,7 @@ func (r *SignalsReceiver) revokeCached(eventType string, subject map[string]stri
 	if !onlySession && (sub != "" || email != "") {
 		sid = ""
 	}
-	_, err := r.cache.RevokeCachedSessions(sid, sub, email, onlySession)
+	_, err := r.cache.revokeCreatedBy(sid, sub, email, onlySession, notAfter)
 	return err
 }
 

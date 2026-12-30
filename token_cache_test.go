@@ -705,7 +705,7 @@ func TestTokenCacheKeyFailuresKeepTheEntry(t *testing.T) {
 	if err := cache.indexAdd(&Login{Subject: "alice"}, slot); err == nil {
 		t.Fatal("an index under an unknown key id was rewritten")
 	}
-	if removed, err := ahead.indexRemove("sub\x00alice"); err != nil || removed != 1 {
+	if removed, err := ahead.indexRemove("sub\x00alice", 0); err != nil || removed != 1 {
 		t.Fatalf("the index lost a session: %d %v", removed, err)
 	}
 	// A failed tag deletes.
@@ -1301,5 +1301,254 @@ func TestTokenCacheReplacedCacheStopsListening(t *testing.T) {
 	store.mu.Unlock()
 	if listening != 0 {
 		t.Fatalf("%d listeners after leaving the store", listening)
+	}
+}
+
+// A removal ends only sessions created by the event's time and a minute:
+// one created 30 s after is ended, one created 120 s after is kept, and one
+// whose creation time is unknown is ended. Reading a session never stamps
+// its creation time.
+func TestTokenCacheRevocationEndsOnlySessionsCreatedByTheEvent(t *testing.T) {
+	stub := startProvider(t)
+	rp := mustCreate(t, stub.config(nil))
+	cache := rp.sessionCache()
+	iat := nowSec() - 600
+	for id, created := range map[string]float64{"early": iat + 30, "late": iat + 120, "unknown": 0} {
+		login := &Login{Subject: "alice", SID: "sid-alice", AccessToken: "a-" + id, CreatedAt: created, LastUsedAt: nowSec()}
+		slot, _ := cache.slot(id)
+		if err := cache.indexAdd(login, slot); err != nil {
+			t.Fatal(err)
+		}
+		if err := cache.save(id, login); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if held, _ := rp.Session("unknown"); held == nil || held.CreatedAt != 0 {
+		t.Fatal("reading a session stamped its creation time")
+	}
+	removed, err := rp.revokeCreatedBy("", "alice", "", false, iat+revocationSkewSec)
+	if err != nil || removed != 2 {
+		t.Fatalf("removed %d (%v), want early and unknown", removed, err)
+	}
+	for id, want := range map[string]bool{"early": false, "late": true, "unknown": false} {
+		if held, _ := rp.Session(id); (held != nil) != want {
+			t.Fatalf("%s: held %v, want %v", id, held != nil, want)
+		}
+	}
+	late := &Login{Subject: "bob", AccessToken: "b", CreatedAt: iat + 120, LastUsedAt: nowSec()}
+	_ = cache.save("bob-late", late)
+	if err := rp.removeSessionCreatedBy("bob-late", iat+revocationSkewSec); err != nil {
+		t.Fatal(err)
+	}
+	if held, _ := rp.Session("bob-late"); held == nil {
+		t.Fatal("a session created after the event was ended")
+	}
+}
+
+// A revocation goes on past a session it cannot read (a key this process
+// does not hold), removes the others, and reports the failure once.
+func TestTokenCacheRevocationGoesOnPastAnUnreadableSession(t *testing.T) {
+	store := NewMemoryCacheStore(0)
+	k1, k2, index := randomKey(t), randomKey(t), randomKey(t)
+	here := newByteCache(store, staticKeys(t, map[string][]byte{"k1": k1}, "k1", index))
+	ahead := newByteCache(store, staticKeys(t, map[string][]byte{"k1": k1, "k2": k2}, "k2", index))
+	for id, cache := range map[string]*sessionCache{"x1": ahead, "x2": here, "x3": here} {
+		login := &Login{Subject: "alice", AccessToken: id}
+		slot, _ := cache.slot(id)
+		_ = cache.save(id, login)
+		_ = ahead.indexAdd(login, slot)
+	}
+	// The index itself is under k2: rewrite it under k1 so this process
+	// can read it, keeping its three slots.
+	slots, _, _, _ := ahead.indexSlots("sub\x00alice")
+	indexSlot, _ := here.codec.slot(indexNamespace, "sub\x00alice")
+	sealed, _ := here.codec.seal(indexNamespace, indexSlot, indexEntry{Slots: slots})
+	_ = store.Set(indexSlot, sealed)
+	removed, err := here.indexRemove("sub\x00alice", 0)
+	if removed != 2 || err == nil {
+		t.Fatalf("removed %d (%v), want 2 and one error", removed, err)
+	}
+	if got, _, _ := ahead.load("x1"); got == nil {
+		t.Fatal("the unreadable session was removed")
+	}
+}
+
+// When one of an event's two local sessions cannot be removed, the
+// callback is told of the one that was, the SET is left to be delivered
+// again, and the retry that removes the other tells the callback of it.
+func TestTokenCachePartialRemovalTellsTheCallback(t *testing.T) {
+	stub := startProvider(t)
+	rp := mustCreate(t, stub.config(nil))
+	signInAs(t, rp, "alice", "a1")
+	signInAs(t, rp, "alice|sid-alice-2", "a2")
+	tx := startTransmitter(t)
+	var mu sync.Mutex
+	var told [][]string
+	receiver, err := NewSignalsReceiver(tx.url, func(ids []string, _ SignalEvent) {
+		mu.Lock()
+		told = append(told, append([]string(nil), ids...))
+		mu.Unlock()
+	}, ReceiverOptions{
+		Headers:        func() map[string]string { return map[string]string{"authorization": "Bearer app-token"} },
+		PollIntervalMs: 60000,
+		Log:            quietLog{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stuck atomic.Bool
+	stuck.Store(true)
+	receiver.removeLocalHook = func(id string, notAfter float64) error {
+		if id == "a2" && stuck.Load() {
+			return fmt.Errorf("store unavailable")
+		}
+		return rp.removeSessionCreatedBy(id, notAfter)
+	}
+	if err := receiver.Start(); err != nil {
+		t.Fatal(err)
+	}
+	receiver.Stop()
+	for _, id := range []string{"a1", "a2"} {
+		login, _ := rp.Session(id)
+		receiver.Track(TrackedFromLogin(id, login, nil))
+	}
+	jti := tx.deliver(Event["accountDisabled"], map[string]any{"format": "iss_sub", "iss": tx.url, "sub": "alice"}, nil, nil, "", "")
+	poll := func() {
+		t.Helper()
+		if _, err := receiver.PollOnce(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	acked := func() bool {
+		tx.mu.Lock()
+		defer tx.mu.Unlock()
+		return containsString(tx.acked, jti)
+	}
+	poll()
+	poll()
+	mu.Lock()
+	first := fmt.Sprint(told)
+	mu.Unlock()
+	if first != "[[a1]]" || acked() {
+		t.Fatalf("after a partial failure the callback was told %s, acked %v", first, acked())
+	}
+	if held, _ := rp.Session("a1"); held != nil {
+		t.Fatal("a1 was not removed")
+	}
+	stuck.Store(false)
+	poll()
+	poll()
+	mu.Lock()
+	all := fmt.Sprint(told)
+	mu.Unlock()
+	if all != "[[a1] [a2]]" || !acked() {
+		t.Fatalf("after the retry the callback was told %s, acked %v", all, acked())
+	}
+	if held, _ := rp.Session("a2"); held != nil {
+		t.Fatal("a2 was not removed by the retry")
+	}
+}
+
+// The library's removals run before onEndSessions, which finds the
+// sessions already gone; a callback that throws is logged and the SET is
+// acknowledged, with the removals made.
+func TestTokenCacheRemovalsRunBeforeTheCallback(t *testing.T) {
+	stub := startProvider(t)
+	rp := mustCreate(t, stub.config(nil))
+	signInAs(t, rp, "alice", "a1")
+	tx := startTransmitter(t)
+	var receiver *SignalsReceiver
+	var trackedAtCallback, cachedAtCallback bool
+	receiver, err := NewSignalsReceiver(tx.url, func(ids []string, _ SignalEvent) {
+		trackedAtCallback = len(receiver.index.ByPerson("alice")) > 0
+		held, _ := rp.Session("a1")
+		cachedAtCallback = held != nil
+		panic("the application's callback failed")
+	}, ReceiverOptions{
+		Headers:        func() map[string]string { return map[string]string{"authorization": "Bearer app-token"} },
+		PollIntervalMs: 60000,
+		Log:            quietLog{},
+		Cache:          rp,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := receiver.Start(); err != nil {
+		t.Fatal(err)
+	}
+	receiver.Stop()
+	login, _ := rp.Session("a1")
+	receiver.Track(TrackedFromLogin("a1", login, nil))
+	jti := tx.deliver(Event["accountDisabled"], map[string]any{"format": "iss_sub", "iss": tx.url, "sub": "alice"}, nil, nil, "", "")
+	for i := 0; i < 2; i++ {
+		if _, err := receiver.PollOnce(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if trackedAtCallback || cachedAtCallback {
+		t.Fatalf("the callback ran before the removals: tracked %v, cached %v", trackedAtCallback, cachedAtCallback)
+	}
+	tx.mu.Lock()
+	acked := containsString(tx.acked, jti)
+	tx.mu.Unlock()
+	if !acked {
+		t.Fatal("the SET was not acknowledged after the callback threw")
+	}
+}
+
+// The kept removals are bounded (the oldest dropped, with a log), retried
+// a batch at a time with rotation, and the map of first failures is
+// bounded: a SET evicted from it is refused when it fails again.
+func TestTokenCacheRetryBounds(t *testing.T) {
+	saved, savedBatch := maxCacheRetries, localRetryBatchSize
+	maxCacheRetries, localRetryBatchSize = 3, 2
+	t.Cleanup(func() { maxCacheRetries, localRetryBatchSize = saved, savedBatch })
+	stub := startProvider(t)
+	rp := mustCreate(t, stub.config(nil))
+	store := &downStore{MemoryCacheStore: NewMemoryCacheStore(0)}
+	rp.SetCacheStore(store, staticKeys(t, map[string][]byte{"k": randomKey(t)}, "k", randomKey(t)))
+	log := &errorLog{}
+	r := &SignalsReceiver{cache: rp, log: log}
+	store.down.Store(true)
+	op := func(i int) cacheRevocation {
+		return cacheRevocation{event: Event["accountDisabled"], subject: map[string]string{"person": fmt.Sprint("p", i)}, revoke: true}
+	}
+	r.mu.Lock()
+	for i := 0; i < 5; i++ {
+		r.keepLocallyLocked([]cacheRevocation{op(i)})
+	}
+	kept := len(r.localRetries)
+	first := r.localRetries[0].subject["person"]
+	r.mu.Unlock()
+	if kept != 3 || first != "p2" {
+		t.Fatalf("kept %d starting at %s, want 3 starting at p2", kept, first)
+	}
+	if len(log.errors) != 2 {
+		t.Fatalf("%d drops logged, want 2", len(log.errors))
+	}
+	r.reapplyLocalRetries()
+	r.mu.Lock()
+	order := []string{}
+	for _, one := range r.localRetries {
+		order = append(order, one.subject["person"])
+	}
+	r.mu.Unlock()
+	if strings.Join(order, ",") != "p4,p2,p3" {
+		t.Fatalf("after one poll the list is %v, want p4,p2,p3", order)
+	}
+	for i := 0; i < 4; i++ {
+		if err := r.cacheFailed(fmt.Sprint("jti-", i), []cacheRevocation{op(10 + i)}, fmt.Errorf("down")); err == nil {
+			t.Fatal("a failure was not reported")
+		}
+	}
+	r.mu.Lock()
+	_, evictedPast := r.pastBound["jti-0"]
+	waiting := len(r.retrying)
+	r.mu.Unlock()
+	if !evictedPast || waiting != 3 {
+		t.Fatalf("evicted past the bound %v, waiting %d", evictedPast, waiting)
+	}
+	if _, isRetry := r.cacheFailed("jti-0", []cacheRevocation{op(20)}, fmt.Errorf("down")).(*retryableSET); isRetry {
+		t.Fatal("a SET evicted from the map was taken again as new")
 	}
 }

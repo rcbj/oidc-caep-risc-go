@@ -564,6 +564,13 @@ func (c *sessionCache) indexNames(login *Login, slot string) (bool, error) {
 	return true, nil
 }
 
+// createdBy says whether a session was created at or before notAfter (0:
+// no limit). A session whose creation time is not known counts as created
+// before.
+func createdBy(login *Login, notAfter float64) bool {
+	return notAfter <= 0 || login.CreatedAt <= 0 || login.CreatedAt <= notAfter
+}
+
 // dropSession deletes a session over the version read and, if it was
 // deleted, takes it out of the index.
 func (c *sessionCache) dropSession(slot, version string, login *Login) (bool, error) {
@@ -584,7 +591,7 @@ var errRevokeUnread = errors.New("a session filed under the subject could not be
 // checked first: an index entry can be stale (the session it named was
 // signed out, and its handle used again by someone else), and a stale entry
 // must never remove another person's session.
-func (c *sessionCache) indexRemove(input string) (int, error) {
+func (c *sessionCache) indexRemove(input string, notAfter float64) (int, error) {
 	if !c.indexed() {
 		return 0, nil
 	}
@@ -623,6 +630,10 @@ func (c *sessionCache) indexRemove(input string) (int, error) {
 			if !containsString(indexInputs(&login), input) {
 				// Stale: the slot now holds a session of someone else.
 				settled[slot] = true
+				break
+			}
+			if !createdBy(&login, notAfter) {
+				// A sign-in after the event: not one it ends.
 				break
 			}
 			gone, err := c.swapSlot(slot, version, nil)
@@ -900,12 +911,11 @@ func (rp *RelyingParty) readSession(cache *sessionCache, sessionID string) (*Log
 	}
 	now := nowSec()
 	idle, absolute := rp.lifetimes()
-	if login.CreatedAt == 0 {
-		// Written before lifetimes were recorded: they start now.
-		login.CreatedAt = now
-		login.LastUsedAt = 0
-	}
-	if (absolute > 0 && now-login.CreatedAt > absolute) || (idle > 0 && login.LastUsedAt > 0 && now-login.LastUsedAt > idle) {
+	// CreatedAt is the sign-in time and is never stamped at a read: an
+	// entry written before it was recorded has no absolute lifetime (its
+	// idle timeout still applies), and counts as created before any event
+	// that revokes it.
+	if (absolute > 0 && login.CreatedAt > 0 && now-login.CreatedAt > absolute) || (idle > 0 && login.LastUsedAt > 0 && now-login.LastUsedAt > idle) {
 		if slot, err := cache.slot(sessionID); err == nil {
 			_, _ = cache.dropSession(slot, version, login)
 		}
@@ -1049,6 +1059,31 @@ func (rp *RelyingParty) Session(sessionID string) (*Login, error) {
 	return login, nil
 }
 
+// removeSessionCreatedBy is RemoveSession for a session created at or
+// before notAfter only (0: whenever it was created).
+func (rp *RelyingParty) removeSessionCreatedBy(sessionID string, notAfter float64) error {
+	if notAfter <= 0 {
+		return rp.RemoveSession(sessionID)
+	}
+	if sessionID == "" {
+		return nil
+	}
+	unlock := rp.lockSession(sessionID)
+	defer unlock()
+	cache := rp.sessionCache()
+	login, _, err := cache.load(sessionID)
+	if err != nil {
+		return errCause("session", "the session store could not be read: "+err.Error(), err)
+	}
+	if login == nil || !createdBy(login, notAfter) {
+		return nil
+	}
+	if err := cache.remove(sessionID); err != nil {
+		return errCause("session", "the session store could not remove the session: "+err.Error(), err)
+	}
+	return nil
+}
+
 // RemoveSession clears a session's tokens: sign-out, or a CAEP session-revoked.
 // It takes the session's lock, so a refresh already in flight finishes first
 // and cannot write the session back afterwards.
@@ -1072,21 +1107,27 @@ func (rp *RelyingParty) RemoveSession(sessionID string) error {
 // it is given this relying party; an application may too. With an
 // application SessionStore, which keeps no index, it removes nothing.
 func (rp *RelyingParty) RevokeCachedSessions(sid, sub, email string, onlySession bool) (int, error) {
+	return rp.revokeCreatedBy(sid, sub, email, onlySession, 0)
+}
+
+// revokeCreatedBy is RevokeCachedSessions for sessions created at or
+// before notAfter only (0: every one).
+func (rp *RelyingParty) revokeCreatedBy(sid, sub, email string, onlySession bool, notAfter float64) (int, error) {
 	cache := rp.sessionCache()
 	if !cache.indexed() {
 		return 0, nil
 	}
 	if sid != "" {
-		removed, err := cache.indexRemove("sid\x00" + sid)
+		removed, err := cache.indexRemove("sid\x00"+sid, notAfter)
 		if err != nil || removed > 0 || onlySession {
 			return removed, err
 		}
 	}
 	if sub != "" {
-		return cache.indexRemove("sub\x00" + sub)
+		return cache.indexRemove("sub\x00"+sub, notAfter)
 	}
 	if email != "" {
-		return cache.indexRemove("email\x00" + strings.ToLower(email))
+		return cache.indexRemove("email\x00"+strings.ToLower(email), notAfter)
 	}
 	return 0, nil
 }
