@@ -1616,3 +1616,17 @@ func TestTokenCacheSignOutNeverFailsOnAKeyProblem(t *testing.T) {
 		t.Fatal("the session was kept")
 	}
 }
+
+// A SET whose event is older than the limit is past the bound at its first
+// failure, even when its jti is not remembered.
+func TestTokenCacheOldEventIsPastTheBound(t *testing.T) {
+	r := &SignalsReceiver{log: &errorLog{}}
+	old := []cacheRevocation{{event: Event["accountDisabled"], subject: map[string]string{"person": "p"}, revoke: true, notAfter: nowSec() - 20*60 + revocationSkewSec}}
+	if _, later := r.cacheFailed("old", old, fmt.Errorf("down")).(*retryableSET); later {
+		t.Fatal("a SET whose iat is past the limit was given a window")
+	}
+	fresh := []cacheRevocation{{event: Event["accountDisabled"], subject: map[string]string{"person": "p"}, revoke: true, notAfter: nowSec() - 60 + revocationSkewSec}}
+	if _, later := r.cacheFailed("fresh", fresh, fmt.Errorf("down")).(*retryableSET); !later {
+		t.Fatal("a recent SET was not left for redelivery")
+	}
+}

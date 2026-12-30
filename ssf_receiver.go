@@ -972,7 +972,17 @@ func (r *SignalsReceiver) cacheFailed(jti string, ops []cacheRevocation, cause e
 	}
 	pending.attempts++
 	pending.ops = ops
-	if time.Since(pending.first) < cacheRetryLimit {
+	// Past the bound also when the event itself is older than the limit
+	// (its iat, or its arrival when earlier), so a jti no longer
+	// remembered here never gets a fresh window.
+	eventTime := 0.0
+	for _, op := range ops {
+		if at := op.notAfter - revocationSkewSec; op.notAfter > 0 && (eventTime == 0 || at < eventTime) {
+			eventTime = at
+		}
+	}
+	tooOld := eventTime > 0 && nowSec()-eventTime > cacheRetryLimit.Seconds()
+	if !tooOld && time.Since(pending.first) < cacheRetryLimit {
 		r.retrying[jti] = pending
 		r.mu.Unlock()
 		return &retryableSET{cause: cause}
