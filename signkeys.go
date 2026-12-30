@@ -461,7 +461,7 @@ func signingKeyFromJWK(jwk map[string]any) (*signingKey, error) {
 		if value == "" {
 			return nil, fmt.Errorf("the JWK has no %s", name)
 		}
-		raw, err := base64.RawURLEncoding.Strict().DecodeString(value)
+		raw, err := joseDecode(value)
 		if err != nil {
 			return nil, fmt.Errorf("the JWK's %s is not base64url", name)
 		}
@@ -692,37 +692,37 @@ func jwsHash(alg string) crypto.Hash {
 }
 
 // sign makes the JWS signature of msg with alg (RFC 7515 section 5.1 signing
-// input): ECDSA as fixed-width r || s, ML-DSA and SLH-DSA pure with an empty
-// context (hedged), composites as both halves over M'.
+// input) through the JOSE provider (joseprovider.go): jwx's signer for a
+// standard row (RSASSA-PKCS1-v1_5, RSASSA-PSS, ECDSA as fixed-width r || s,
+// Ed25519, ML-DSA pure with an empty context); this library's own code for
+// ES256K (decred, constant time), Ed448, SLH-DSA and the composites (both
+// halves over M').
 func (k *signingKey) sign(alg string, msg []byte) ([]byte, error) {
 	if !k.fits(alg) {
 		return nil, fmt.Errorf("a %s key cannot sign %s", k.describe(), alg)
 	}
 	switch k.kind {
 	case keyKindRSA:
-		h := jwsHash(alg)
-		sum := h.New()
-		sum.Write(msg)
-		if strings.HasPrefix(alg, "PS") {
-			return rsa.SignPSS(rand.Reader, k.rsa, h, sum.Sum(nil), &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: h})
-		}
-		return rsa.SignPKCS1v15(rand.Reader, k.rsa, h, sum.Sum(nil))
+		return joseSignInput(alg, k.rsa, msg)
 	case keyKindEC:
-		h := jwsHash(alg)
-		sum := h.New()
-		sum.Write(msg)
-		return signECDSARaw(k.ec, sum.Sum(nil))
+		return joseSignInput(alg, k.ec, msg)
 	case keyKindSecp256k1:
+		// decred's constant-time signer, never crypto/ecdsa on a custom
+		// curve (Go's generic path is variable time and is refused in FIPS
+		// 140-3 only mode); sigalgs.go verifies ES256K.
 		digest := sha256.Sum256(msg)
 		sig := secp256k1ecdsa.Sign(k.k1, digest[:])
 		r, s := sig.R(), sig.S()
 		rb, sb := r.Bytes(), s.Bytes()
 		return append(rb[:], sb[:]...), nil
 	case keyKindEd25519:
-		return ed25519.Sign(k.ed, msg), nil
+		return joseSignInput(alg, k.ed, msg)
 	case keyKindEd448:
 		return ed448.Sign(k.ed448, msg, ""), nil
 	case keyKindAKP:
+		if jwsProviderOf(alg, "") == joseStandard {
+			return joseSignInput(alg, k.akp.mldsa, msg)
+		}
 		return k.akp.sign(msg)
 	}
 	return nil, errors.New("the key cannot sign")

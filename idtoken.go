@@ -183,7 +183,7 @@ func signatureOK(token, alg string, jwks []map[string]any, secret string) (bool,
 		if keyErr != nil {
 			continue
 		}
-		if VerifySignature(key, alg, signing, sig) {
+		if verifyTokenWithJWK(token, alg, jwk, key, signing, sig) {
 			return true, nil
 		}
 	}

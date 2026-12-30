@@ -172,10 +172,22 @@ type providerStub struct {
 	expiresIn    int
 	forceType    string
 	refreshFails bool
-	proofs       []seenProof
-	nonceAsks    int
-	authParams   url.Values
-	bound        map[string]string // access token -> jkt
+	// rotateRefresh spends a refresh token: a second use is invalid_grant.
+	rotateRefresh bool
+	// refreshGrants counts refresh grants answered.
+	refreshGrants int
+	proofs        []seenProof
+	// accessTokenLength pads access tokens with filler to this many characters,
+	// the size of a real post-quantum JWT.
+	accessTokenLength int
+	// userinfoStatus: UserInfo reads the request and answers this status, as a
+	// server that refuses it does.
+	userinfoStatus int
+	// userinfoHeaders are the headers of every UserInfo request, as they arrived.
+	userinfoHeaders []http.Header
+	nonceAsks       int
+	authParams      url.Values
+	bound           map[string]string // access token -> jkt
 }
 
 type seenProof struct {
@@ -267,7 +279,8 @@ func (s *providerStub) checkProof(r *http.Request, accessToken, nonce string) (s
 	s.proofs = append(s.proofs, seenProof{path: r.URL.Path, header: header, claims: claims})
 	s.mu.Unlock()
 	jwk, _ := asMap(header["jwk"])
-	if header["typ"] != "dpop+jwt" || header["alg"] != "ES256" || jwk == nil || jwk["d"] != nil {
+	alg := sprint(header["alg"])
+	if header["typ"] != "dpop+jwt" || (alg != "ES256" && alg != "ML-DSA-87") || jwk == nil || jwk["d"] != nil || jwk["priv"] != nil {
 		return "", "header fields"
 	}
 	key, err := PublicKeyFromJWK(jwk)
@@ -275,7 +288,7 @@ func (s *providerStub) checkProof(r *http.Request, accessToken, nonce string) (s
 		return "", "jwk"
 	}
 	sig, err := B64URLDecode(parts[2], "sig")
-	if err != nil || !VerifySignature(key, "ES256", []byte(parts[0]+"."+parts[1]), sig) {
+	if err != nil || !VerifySignature(key, alg, []byte(parts[0]+"."+parts[1]), sig) {
 		return "", "signature"
 	}
 	if claims["htm"] != r.Method || claims["htu"] != s.url+r.URL.Path || sprint(claims["jti"]) == "" {
@@ -295,6 +308,12 @@ func (s *providerStub) checkProof(r *http.Request, accessToken, nonce string) (s
 	}
 	if nonce != "" && claims["nonce"] != nonce {
 		return "", "use_dpop_nonce"
+	}
+	if alg == "ML-DSA-87" {
+		// RFC 9964: an AKP key's thumbprint is over alg, kty and pub.
+		canonical := `{"alg":"` + alg + `","kty":"AKP","pub":"` + sprint(jwk["pub"]) + `"}`
+		sum := sha256.Sum256([]byte(canonical))
+		return base64.RawURLEncoding.EncodeToString(sum[:]), ""
 	}
 	canonical := `{"crv":"` + sprint(jwk["crv"]) + `","kty":"EC","x":"` + sprint(jwk["x"]) + `","y":"` + sprint(jwk["y"]) + `"}`
 	sum := sha256.Sum256([]byte(canonical))
@@ -333,6 +352,9 @@ func (s *providerStub) tokenFor(row map[string]string, jkt string) map[string]an
 	buf := make([]byte, 16)
 	_, _ = rand.Read(buf)
 	accessToken := base64.RawURLEncoding.EncodeToString(buf)
+	if missing := s.accessTokenLength - len(accessToken); missing > 0 {
+		accessToken += strings.Repeat("x", missing)
+	}
 	_, _ = rand.Read(buf)
 	refreshToken := base64.RawURLEncoding.EncodeToString(buf)
 	now := time.Now().Unix()
@@ -372,7 +394,7 @@ func (s *providerStub) tokenFor(row map[string]string, jkt string) map[string]an
 	}
 	payload := map[string]any{
 		"iss": s.url, "sub": row["sub"], "aud": aud, "exp": exp, "iat": iat, "nonce": row["nonce"],
-		"email": row["email"], "name": "Demo User", "preferred_username": row["sub"], "sid": row["sid"],
+		"email": row["email"], "email_verified": true, "name": "Demo User", "preferred_username": row["sub"], "sid": row["sid"],
 		"at_hash": atHash,
 	}
 	if acr != "" {
@@ -443,7 +465,13 @@ func (s *providerStub) serve(w http.ResponseWriter, r *http.Request) {
 		claims := s.access[token]
 		jkt := s.bound[token]
 		nonce := s.rsNonce
+		s.userinfoHeaders = append(s.userinfoHeaders, r.Header.Clone())
+		refuse := s.userinfoStatus
 		s.mu.Unlock()
+		if refuse != 0 {
+			writeJSON(w, refuse, map[string]any{"error": "refused"})
+			return
+		}
 		if jkt != "" {
 			if scheme != "DPoP" {
 				writeJSON(w, 401, map[string]any{"error": "invalid_token", "error_description": "a DPoP-bound token sent as " + scheme})
@@ -519,6 +547,11 @@ func (s *providerStub) serve(w http.ResponseWriter, r *http.Request) {
 		// A login_hint signs that user in, so several users can sign in at once.
 		if hint := params.Get("login_hint"); hint != "" {
 			row["sub"], row["email"], row["sid"] = hint, hint+"@example.com", "sid-"+hint
+			// "user|sid" signs that user in under a provider session of
+			// its own, for a person with several sessions.
+			if i := strings.Index(hint, "|"); i >= 0 {
+				row["sub"], row["email"], row["sid"] = hint[:i], hint[:i]+"@example.com", hint[i+1:]
+			}
 		}
 		buf := make([]byte, 16)
 		_, _ = rand.Read(buf)
@@ -562,6 +595,12 @@ func (s *providerStub) serve(w http.ResponseWriter, r *http.Request) {
 			s.mu.Lock()
 			row := s.refresh[params.Get("refresh_token")]
 			fails := s.refreshFails
+			if row != nil && !fails {
+				s.refreshGrants++
+				if s.rotateRefresh {
+					delete(s.refresh, params.Get("refresh_token"))
+				}
+			}
 			s.mu.Unlock()
 			if row == nil || fails {
 				writeJSON(w, 400, map[string]any{"error": "invalid_grant"})

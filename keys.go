@@ -14,6 +14,9 @@ import (
 	"crypto/sha512"
 	"hash"
 	"math/big"
+
+	"github.com/lestrrat-go/jwx/v4/jwk"
+	"github.com/lestrrat-go/jwx/v4/jws"
 )
 
 type algSpec struct {
@@ -218,6 +221,8 @@ func signRaw(key any, spec algSpec, input []byte) ([]byte, error) {
 	if !ok {
 		return nil, errCode("protocol", "hmac key is not bytes")
 	}
+	// HMAC is this library's own (crypto/hmac), outside the shared JOSE
+	// provider's table.
 	_, fn := hashOf(spec.hash)
 	mac := hmac.New(fn, secret)
 	mac.Write(input)
@@ -234,6 +239,11 @@ func concatRS(r, s *big.Int, size int) []byte {
 }
 
 // VerifySignature reports whether signature matches. A malformed signature is a miss.
+// The library's policy is checked here (the key type and curve bound to alg,
+// RSA of 2048 bits or more); the signature is checked by the JOSE provider
+// (joseprovider.go): jwx's verifier for a standard row, sigalgs.go for an iya
+// one (EdDSA on Ed448, SLH-DSA, the composites), never through jwx. HMAC is
+// crypto/hmac.
 func VerifySignature(key any, alg string, input, signature []byte) bool {
 	spec, ok := algSpecs[alg]
 	if !ok || key == nil {
@@ -241,6 +251,7 @@ func VerifySignature(key any, alg string, input, signature []byte) bool {
 	}
 	switch spec.mode {
 	case "hmac":
+		// crypto/hmac, compared in constant time.
 		secret, ok := key.([]byte)
 		if !ok {
 			return false
@@ -251,46 +262,69 @@ func VerifySignature(key any, alg string, input, signature []byte) bool {
 		return hmac.Equal(mac.Sum(nil), signature)
 	case "pkcs1", "pss":
 		pub, ok := rsaPublic(key)
-		if !ok || pub.N.BitLen() < minRSABits {
-			return false
-		}
-		ch, _ := hashOf(spec.hash)
-		sum := digest(spec.hash, input)
-		if spec.mode == "pkcs1" {
-			return rsa.VerifyPKCS1v15(pub, ch, sum, signature) == nil
-		}
-		return rsa.VerifyPSS(pub, ch, sum, signature, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: ch}) == nil
+		return ok && pub.N.BitLen() >= minRSABits && joseVerifyInput(alg, pub, input, signature)
 	case "p1363":
 		pub, ok := key.(*ecdsa.PublicKey)
-		if !ok || algForCurve(pub.Curve) != alg {
-			return false
-		}
-		size := curveSize(pub.Curve)
-		if len(signature) != size*2 {
-			return false
-		}
-		r := new(big.Int).SetBytes(signature[:size])
-		s := new(big.Int).SetBytes(signature[size:])
-		sum := digest(spec.hash, input)
-		return ecdsa.Verify(pub, sum, r, s)
+		return ok && algForCurve(pub.Curve) == alg && joseVerifyInput(alg, pub, input, signature)
 	case "es256k":
+		// An iya row (joseprovider.go): sigalgs.go verifies it.
 		pub, ok := key.(*secp256k1PublicKey)
-		return ok && verifyES256K(pub, input, signature)
+		return ok && pub.VerifyJOSE(alg, input, signature)
 	case "eddsa":
 		// EdDSA runs the curve the key names (RFC 8037); Ed25519 only Ed25519.
 		switch pub := key.(type) {
 		case ed25519.PublicKey:
-			return ed25519.Verify(pub, input, signature)
+			return joseVerifyInput(alg, pub, input, signature)
 		case ed448PublicKey:
 			return alg == "EdDSA" && verifyEd448(pub, input, signature)
 		}
 		return false
 	case "akp":
-		pub, ok := key.(*akpPublicKey)
-		return ok && verifyAKP(pub, alg, input, signature)
+		switch pub := key.(type) {
+		case *akpPublicKey:
+			if jwsProviderOf(alg, "") == joseStandard {
+				// ML-DSA: jwx imports the key and verifies.
+				jwkKey, err := joseStandardKey(map[string]any{"kty": "AKP", "alg": pub.Alg, "pub": B64URLEncode(pub.Pub)}, minRSABits)
+				return err == nil && pub.Alg == alg && joseVerifyInput(alg, jwkKey, input, signature)
+			}
+			return pub.VerifyJOSE(alg, input, signature)
+		}
+		return false
 	default:
 		return false
 	}
+}
+
+// joseVerifyInput checks a signature over a JWS signing input with jwx's
+// verifier for a standard row; joseAlgorithm refuses any other.
+func joseVerifyInput(alg string, key any, input, signature []byte) bool {
+	algorithm, err := joseAlgorithm(alg)
+	if err != nil {
+		return false
+	}
+	verifier, err := jws.VerifierFor(algorithm)
+	return err == nil && verifier.Verify(key, input, signature) == nil
+}
+
+// verifyTokenWithJWK verifies a whole compact JWS with one JWKS key through
+// the JOSE provider: jwx parses and verifies the token for a standard row
+// (the key imported by jwx), and sigalgs.go verifies an iya row after the
+// provider has checked its header. key is what PublicKeyFromJWK read from
+// jwk.
+func verifyTokenWithJWK(token, alg string, jwk map[string]any, key any, input, signature []byte) bool {
+	if jwsProviderOf(alg, sprint(jwk["crv"])) == joseStandard {
+		if _, isAKP := key.(*akpPublicKey); isAKP && sprint(jwk["alg"]) != alg {
+			return false
+		}
+		jwkKey, err := joseStandardKey(jwk, minRSABits)
+		if err != nil {
+			return false
+		}
+		_, ok := joseVerifyToken(token, alg, jwkKey, minRSABits, input, signature)
+		return ok
+	}
+	_, ok := joseVerifyToken(token, alg, key, minRSABits, input, signature)
+	return ok
 }
 
 func rsaPublic(key any) (*rsa.PublicKey, bool) {
@@ -320,63 +354,46 @@ func PublicKeyFromJWK(jwk map[string]any) (any, error) {
 	return key, nil
 }
 
+// publicFromJWK reads a public JWK. jwx imports the standard keys (RSA, EC on
+// P-256/384/521, OKP Ed25519) and they are returned as Go's key
+// types (*rsa.PublicKey, *ecdsa.PublicKey, ed25519.PublicKey); an OKP Ed448
+// and every AKP key are read here (sigalgs.go), as the iya verifier and the
+// alg binding need them.
 func publicFromJWK(jwk map[string]any, kty string) (any, error) {
+	for _, name := range []string{"n", "e", "x", "y"} {
+		if value, present := jwk[name]; present {
+			if _, err := B64URLDecode(sprint(value), name); err != nil {
+				return nil, err
+			}
+		}
+	}
 	switch kty {
 	case "RSA":
-		nRaw, nOK := asString(jwk["n"])
-		eRaw, eOK := asString(jwk["e"])
-		if !nOK || !eOK {
+		if _, nOK := asString(jwk["n"]); !nOK {
 			return nil, errCode("signature", "missing modulus")
 		}
-		nb, err := B64URLDecode(nRaw, "n")
-		if err != nil {
-			return nil, err
+		if _, eOK := asString(jwk["e"]); !eOK {
+			return nil, errCode("signature", "missing modulus")
 		}
-		eb, err := B64URLDecode(eRaw, "e")
-		if err != nil {
-			return nil, err
-		}
-		e := new(big.Int).SetBytes(eb)
-		if !e.IsInt64() || e.Int64() <= 0 || e.Int64() > int64(^uint(0)>>1) {
-			return nil, errCode("signature", "bad exponent")
-		}
-		return &rsa.PublicKey{N: new(big.Int).SetBytes(nb), E: int(e.Int64())}, nil
 	case "EC":
 		crv := sprint(jwk["crv"])
-		var curve elliptic.Curve
-		var size int
-		switch crv {
-		case "secp256k1":
-			xb, err := B64URLDecode(sprint(jwk["x"]), "x")
+		if crv == "secp256k1" {
+			// ES256K is an iya row: the key is read here, never by jwx.
+			key, err := joseSecp256k1Key(jwk)
 			if err != nil {
-				return nil, err
+				return nil, errCode("signature", "EC coordinate length")
 			}
-			yb, err := B64URLDecode(sprint(jwk["y"]), "y")
-			if err != nil {
-				return nil, err
-			}
-			return secp256k1FromXY(xb, yb)
-		case "P-256":
-			curve, size = elliptic.P256(), 32
-		case "P-384":
-			curve, size = elliptic.P384(), 48
-		case "P-521":
-			curve, size = elliptic.P521(), 66
-		default:
+			return key, nil
+		}
+		size := map[string]int{"P-256": 32, "P-384": 48, "P-521": 66}[crv]
+		if size == 0 {
 			return nil, errCode("signature", "unknown curve")
 		}
-		xb, err := B64URLDecode(sprint(jwk["x"]), "x")
-		if err != nil {
-			return nil, err
-		}
-		yb, err := B64URLDecode(sprint(jwk["y"]), "y")
-		if err != nil {
-			return nil, err
-		}
+		xb, _ := B64URLDecode(sprint(jwk["x"]), "x")
+		yb, _ := B64URLDecode(sprint(jwk["y"]), "y")
 		if len(xb) != size || len(yb) != size {
 			return nil, errCode("signature", "EC coordinate length")
 		}
-		return &ecdsa.PublicKey{Curve: curve, X: new(big.Int).SetBytes(xb), Y: new(big.Int).SetBytes(yb)}, nil
 	case "OKP":
 		crv := sprint(jwk["crv"])
 		if crv != "Ed25519" && crv != "Ed448" {
@@ -392,10 +409,19 @@ func publicFromJWK(jwk map[string]any, kty string) (any, error) {
 		if len(xb) != ed25519.PublicKeySize {
 			return nil, errCode("signature", "Ed25519 length")
 		}
-		return ed25519.PublicKey(append([]byte(nil), xb...)), nil
 	case "AKP":
 		return akpFromJWK(jwk)
 	default:
 		return nil, nil
 	}
+	key, err := joseStandardKey(jwk, 0)
+	if err != nil {
+		return nil, err
+	}
+	return joseExportRaw(key)
+}
+
+// joseExportRaw is the Go key a jwx key holds.
+func joseExportRaw(key jwk.Key) (any, error) {
+	return jwk.Export[any](key)
 }

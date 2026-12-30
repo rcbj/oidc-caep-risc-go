@@ -4,7 +4,6 @@
 package oidc
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"strings"
 )
@@ -95,12 +94,12 @@ func isSignedCompactJWS(text string) bool {
 	if len(parts) != 3 || parts[0] == "" || parts[2] == "" {
 		return false
 	}
-	raw, err := base64.RawURLEncoding.DecodeString(parts[0])
+	raw, err := joseDecode(parts[0])
 	if err != nil {
 		return false
 	}
-	var header map[string]any
-	if json.Unmarshal(raw, &header) != nil {
+	header, err := joseObject(raw)
+	if err != nil {
 		return false
 	}
 	alg := sprint(header["alg"])
