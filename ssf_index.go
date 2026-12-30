@@ -299,8 +299,8 @@ func TrackedFromLogin(localID string, login *Login, expiresAt *float64) map[stri
 	session := map[string]any{"local_id": localID, "person": ""}
 	if login != nil {
 		session["person"] = login.Subject
-		if login.Email != "" {
-			session["email"] = login.Email
+		if email := verifiedEmail(login); email != "" {
+			session["email"] = email
 		}
 		if login.SID != "" {
 			session["idp_session"] = login.SID

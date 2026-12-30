@@ -352,8 +352,8 @@ func indexInputs(login *Login) []string {
 	if login.SID != "" {
 		out = append(out, "sid\x00"+login.SID)
 	}
-	if login.Email != "" {
-		out = append(out, "email\x00"+strings.ToLower(login.Email))
+	if email := verifiedEmail(login); email != "" {
+		out = append(out, "email\x00"+strings.ToLower(email))
 	}
 	return out
 }
@@ -745,8 +745,8 @@ func (c *sessionCache) revokeOwnersOf(sid string, notAfter float64) (int, error)
 		owner := ""
 		if login.Subject != "" {
 			owner = "sub\x00" + login.Subject
-		} else if login.Email != "" {
-			owner = "email\x00" + strings.ToLower(login.Email)
+		} else if email := verifiedEmail(&login); email != "" {
+			owner = "email\x00" + strings.ToLower(email)
 		}
 		if owner != "" && !containsString(owners, owner) {
 			owners = append(owners, owner)

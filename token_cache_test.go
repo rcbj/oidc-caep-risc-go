@@ -1002,8 +1002,8 @@ func TestTokenCacheTransientRefreshErrorsKeepTheSession(t *testing.T) {
 // finds, replaces and forgets sessions.
 func TestSessionIndexIsSealedAndHashed(t *testing.T) {
 	index := NewSessionIndex(0)
-	index.Add(TrackedFromLogin("local-alice", &Login{Subject: "sub-alice", Email: "Alice@Example.com", SID: "sid-alice"}, nil))
-	index.Add(TrackedFromLogin("local-bob", &Login{Subject: "sub-bob", Email: "bob@example.com", SID: "sid-bob"}, nil))
+	index.Add(TrackedFromLogin("local-alice", &Login{Subject: "sub-alice", Email: "Alice@Example.com", Claims: verified, SID: "sid-alice"}, nil))
+	index.Add(TrackedFromLogin("local-bob", &Login{Subject: "sub-bob", Email: "bob@example.com", Claims: verified, SID: "sid-bob"}, nil))
 	secrets := []string{"local-alice", "sub-alice", "alice@example.com", "Alice@Example.com", "sid-alice"}
 	for slot, entry := range index.sessions {
 		for _, secret := range secrets {
@@ -1058,9 +1058,9 @@ func TestSessionIndexIsSealedAndHashed(t *testing.T) {
 // person's sessions, even when its subject also names one session.
 func TestSessionsForNarrowsOnlySessionRevoked(t *testing.T) {
 	r := &SignalsReceiver{index: NewSessionIndex(0)}
-	r.index.Add(TrackedFromLogin("a1", &Login{Subject: "alice", Email: "alice@example.com", SID: "sid-1"}, nil))
-	r.index.Add(TrackedFromLogin("a2", &Login{Subject: "alice", Email: "alice@example.com", SID: "sid-2"}, nil))
-	r.index.Add(TrackedFromLogin("b1", &Login{Subject: "bob", Email: "bob@example.com", SID: "sid-3"}, nil))
+	r.index.Add(TrackedFromLogin("a1", &Login{Subject: "alice", Email: "alice@example.com", Claims: verified, SID: "sid-1"}, nil))
+	r.index.Add(TrackedFromLogin("a2", &Login{Subject: "alice", Email: "alice@example.com", Claims: verified, SID: "sid-2"}, nil))
+	r.index.Add(TrackedFromLogin("b1", &Login{Subject: "bob", Email: "bob@example.com", Claims: verified, SID: "sid-3"}, nil))
 	both := map[string]string{"person": "alice", "idpSession": "sid-1"}
 	cases := []struct {
 		event   string
@@ -1239,7 +1239,7 @@ func TestTokenCacheIndexBackstopSweepsOrphans(t *testing.T) {
 	// Orphans: index slots naming sessions that were deleted around the
 	// index (a tampered entry, a sign-out that could not read it).
 	for i := 0; i < 12; i++ {
-		login := &Login{Subject: fmt.Sprint("ghost-", i), SID: fmt.Sprint("gs-", i), Email: fmt.Sprint("g", i, "@example.com")}
+		login := &Login{Subject: fmt.Sprint("ghost-", i), SID: fmt.Sprint("gs-", i), Email: fmt.Sprint("g", i, "@example.com"), Claims: verified}
 		slot, _ := cache.slot(fmt.Sprint("g", i))
 		_ = cache.indexAdd(login, slot)
 	}
@@ -1782,7 +1782,7 @@ func TestTokenCacheSweepIsIncrementalAndFilesAgain(t *testing.T) {
 	rp.SetCacheStore(store, staticKeys(t, map[string][]byte{"k": randomKey(t)}, "k", randomKey(t)))
 	cache := rp.sessionCache()
 	for i := 0; i < 12; i++ {
-		login := &Login{Subject: fmt.Sprint("ghost-", i), SID: fmt.Sprint("gs-", i), Email: fmt.Sprint("g", i, "@example.com")}
+		login := &Login{Subject: fmt.Sprint("ghost-", i), SID: fmt.Sprint("gs-", i), Email: fmt.Sprint("g", i, "@example.com"), Claims: verified}
 		slot, _ := cache.slot(fmt.Sprint("g", i))
 		_ = cache.indexAdd(login, slot)
 	}
@@ -1902,7 +1902,7 @@ func TestTokenCachePastTheBoundRemovesOnlyTheSameSignIn(t *testing.T) {
 	}
 	// x2 is signed in again meanwhile: a newer marker in the same slot.
 	put("x2", "gen-3")
-	past := r.pastTheBound([]cacheRevocation{*left})[0]
+	past := r.pastTheBound([]cacheRevocation{*left}, time.Time{})[0]
 	if rest, err := r.apply(past); err != nil {
 		t.Fatalf("past the bound: %v %+v", err, rest)
 	}
@@ -1965,7 +1965,8 @@ func TestTokenCacheTheFirstReadableListingIsTheCapture(t *testing.T) {
 	put("x1", "gen-1")
 	log := &errorLog{}
 	r := &SignalsReceiver{cache: rp, client: rp, log: log}
-	op := r.pastTheBound([]cacheRevocation{{event: Event["accountDisabled"], subject: map[string]string{"person": "alice"}, revoke: true, notAfter: nowSec()}})[0]
+	op := r.pastTheBound([]cacheRevocation{{event: Event["accountDisabled"], subject: map[string]string{"person": "alice"}, revoke: true, notAfter: nowSec()}}, time.Time{})[0]
+	op.deadline = time.Now().Add(time.Minute)
 	left, err := r.apply(op)
 	if err == nil || left == nil || left.listed || len(left.captured) != 0 {
 		t.Fatalf("an unread list: %v %+v", err, left)
@@ -1974,6 +1975,9 @@ func TestTokenCacheTheFirstReadableListingIsTheCapture(t *testing.T) {
 		t.Fatal("a session was deleted before its list was read")
 	}
 	readable()
+	if left.deadline != op.deadline {
+		t.Fatal("an attempt that read no list moved the deadline")
+	}
 	if rest, err := r.apply(*left); err != nil {
 		t.Fatalf("the first readable listing: %v %+v", err, rest)
 	}
@@ -1999,5 +2003,98 @@ func TestTokenCacheTheFirstReadableListingIsTheCapture(t *testing.T) {
 	r.mu.Unlock()
 	if n != 0 || len(log.errors) != 1 {
 		t.Fatalf("%d kept, %d logged; want the lapsed removal dropped and logged once", n, len(log.errors))
+	}
+}
+
+// verified marks an address the provider verified.
+var verified = map[string]any{"email_verified": true}
+
+// An address is filed and matched only when the provider verified it.
+func TestTokenCacheEmailIsMatchedOnlyWhenVerified(t *testing.T) {
+	stub := startProvider(t)
+	rp := mustCreate(t, stub.config(nil))
+	cache := rp.sessionCache()
+	put := func(id string, login *Login) {
+		slot, _ := cache.slot(id)
+		_ = cache.indexAdd(login, slot)
+		_ = cache.save(id, login)
+	}
+	put("v", &Login{Subject: "alice", Email: "a@example.com", Claims: verified, AccessToken: "v", LastUsedAt: nowSec()})
+	put("u", &Login{Subject: "mallory", Email: "a@example.com", Claims: map[string]any{"email_verified": false}, AccessToken: "u", LastUsedAt: nowSec()})
+	put("n", &Login{SID: "s-n", Email: "a@example.com", AccessToken: "n", LastUsedAt: nowSec()})
+	if removed, err := rp.RevokeCachedSessions("", "", "A@example.com", false); err != nil || removed != 1 {
+		t.Fatalf("removed %d (%v), want only the verified one", removed, err)
+	}
+	if held, _ := rp.Session("u"); held == nil {
+		t.Fatal("an unverified address was matched")
+	}
+	// As an owner: a sid's session with only an unverified address names
+	// nobody, so only that sid's sessions go.
+	if removed, err := rp.RevokeCachedSessions("s-n", "", "", false); err != nil || removed != 1 {
+		t.Fatalf("removed %d (%v), want the sid's one", removed, err)
+	}
+	if held, _ := rp.Session("u"); held == nil {
+		t.Fatal("an unverified owner address ended another session")
+	}
+	index := NewSessionIndex(0)
+	index.Add(TrackedFromLogin("l1", &Login{Subject: "x", Email: "b@example.com"}, nil))
+	index.Add(TrackedFromLogin("l2", &Login{Subject: "y", Email: "b@example.com", Claims: verified}, nil))
+	if got := index.ByEmail("b@example.com"); strings.Join(got, ",") != "l2" {
+		t.Fatalf("ByEmail %v, want l2", got)
+	}
+}
+
+// sessionCASFails refuses every compare-and-set on a session slot.
+type sessionCASFails struct {
+	*MemoryCacheStore
+}
+
+func (s *sessionCASFails) CompareAndSet(slot, version string, value []byte) (bool, error) {
+	if strings.HasPrefix(slot, sessionNamespace+"/") {
+		return false, fmt.Errorf("refused")
+	}
+	return s.MemoryCacheStore.CompareAndSet(slot, version, value)
+}
+
+// A kept removal's deadline is the later of the bound and now, plus the
+// absolute lifetime and the skew; a later listing that becomes the
+// capture moves it out again.
+func TestTokenCacheKeptRemovalDeadline(t *testing.T) {
+	stub := startProvider(t)
+	rp := mustCreate(t, stub.config(map[string]any{"sessionAbsoluteLifetimeSec": 3600}))
+	r := &SignalsReceiver{cache: rp, client: rp, log: &errorLog{}}
+	near := func(got, want time.Time) bool {
+		d := got.Sub(want)
+		return d > -2*time.Second && d < 2*time.Second
+	}
+	extra := 3600*time.Second + 60*time.Second
+	if got := r.keptDeadline(time.Now().Add(-20 * time.Minute)); !near(got, time.Now().Add(extra)) {
+		t.Fatalf("bound passed: %v", time.Until(got))
+	}
+	if got := r.keptDeadline(time.Now().Add(-5 * time.Minute)); !near(got, time.Now().Add(10*time.Minute+extra)) {
+		t.Fatalf("bound ahead: %v", time.Until(got))
+	}
+	if got := r.keptDeadline(time.Now().Add(-cacheRetryLimit)); !near(got, time.Now().Add(extra)) {
+		t.Fatalf("at the bound: %v", time.Until(got))
+	}
+
+	store := &sessionCASFails{MemoryCacheStore: NewMemoryCacheStore(0)}
+	k1, k2, index := randomKey(t), randomKey(t), randomKey(t)
+	rp.SetCacheStore(store, staticKeys(t, map[string][]byte{"k1": k1}, "k1", index))
+	here := rp.sessionCache()
+	ahead := newByteCache(store, staticKeys(t, map[string][]byte{"k1": k1, "k2": k2}, "k2", index))
+	login := &Login{Subject: "alice", AccessToken: "x", Generation: "g", LastUsedAt: nowSec()}
+	slot, _ := ahead.slot("x")
+	_ = ahead.save("x", login)
+	indexSlot, _ := here.codec.slot(indexNamespace, "sub\x00alice")
+	sealed, _ := here.codec.seal(indexNamespace, indexSlot, indexEntry{Slots: []string{slot}})
+	_ = store.Set(indexSlot, sealed)
+	op := cacheRevocation{event: Event["accountDisabled"], subject: map[string]string{"person": "alice"}, revoke: true, notAfter: nowSec(), pastBound: true, deadline: time.Now().Add(time.Minute)}
+	left, err := r.apply(op)
+	if err == nil || left == nil || !left.listed || len(left.captured) != 1 {
+		t.Fatalf("the listing that became the capture: %v %+v", err, left)
+	}
+	if !near(left.deadline, time.Now().Add(extra)) {
+		t.Fatalf("the deadline was not moved out: %v", time.Until(left.deadline))
 	}
 }

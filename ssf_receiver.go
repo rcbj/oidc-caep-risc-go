@@ -964,6 +964,11 @@ func (r *SignalsReceiver) apply(op cacheRevocation) (*cacheRevocation, error) {
 			// open is the capture, and past the bound it goes now.
 			left.listed = true
 			left.captured = capturedFrom(left.captured, err)
+			if op.pastBound {
+				// The capture is new: its sessions get the whole
+				// lifetime again.
+				left.deadline = r.keptDeadline(time.Time{})
+			}
 			if op.pastBound && len(left.captured) > 0 {
 				if markErr := r.removeMarked(left.captured); markErr != nil {
 					failure = markErr
@@ -1015,7 +1020,7 @@ func (r *SignalsReceiver) cacheFailed(jti string, ops []cacheRevocation, cause e
 	}
 	if _, past := r.pastBound[jti]; past {
 		// Evicted from the map, or given up on, before: past the bound.
-		r.keepLocallyLocked(r.pastTheBound(ops))
+		r.keepLocallyLocked(r.pastTheBound(ops, time.Time{}))
 		r.mu.Unlock()
 		return fmtErr("ssf", "the session cache could not be updated for this SET")
 	}
@@ -1029,7 +1034,7 @@ func (r *SignalsReceiver) cacheFailed(jti string, ops []cacheRevocation, cause e
 			r.retryOrder = r.retryOrder[1:]
 			if evicted := r.retrying[oldest]; evicted != nil {
 				delete(r.retrying, oldest)
-				r.giveUpLocked(oldest, r.pastTheBound(evicted.ops))
+				r.giveUpLocked(oldest, r.pastTheBound(evicted.ops, evicted.first))
 				r.logGiveUp(oldest, evicted.ops, evicted.attempts, "too many SETs are waiting for the session cache")
 			}
 		}
@@ -1062,7 +1067,7 @@ func (r *SignalsReceiver) cacheFailed(jti string, ops []cacheRevocation, cause e
 		return &retryableSET{cause: cause}
 	}
 	delete(r.retrying, jti)
-	r.giveUpLocked(jti, r.pastTheBound(ops))
+	r.giveUpLocked(jti, r.pastTheBound(ops, pending.first))
 	attempts := pending.attempts
 	r.mu.Unlock()
 	r.logGiveUp(jti, ops, attempts, cause.Error())
@@ -1093,17 +1098,32 @@ func (r *SignalsReceiver) expireRetryingLocked(limit int) []expiredRetry {
 			continue
 		}
 		delete(r.retrying, jti)
-		r.giveUpLocked(jti, r.pastTheBound(pending.ops))
+		r.giveUpLocked(jti, r.pastTheBound(pending.ops, pending.first))
 		out = append(out, expiredRetry{jti: jti, ops: pending.ops, attempts: pending.attempts})
 	}
 	return out
 }
 
 // pastTheBound is ops given up on: each is past the bound, keeps what its
-// first listed attempt could not open, and is dropped at its deadline,
-// the sessions' absolute lifetime from now (30 days without one), by
-// which every session it could name has expired.
-func (r *SignalsReceiver) pastTheBound(ops []cacheRevocation) []cacheRevocation {
+// first listed attempt could not open, and is dropped at its deadline.
+// first is the SET's first failure (zero: not known).
+func (r *SignalsReceiver) pastTheBound(ops []cacheRevocation, first time.Time) []cacheRevocation {
+	out := make([]cacheRevocation, 0, len(ops))
+	for _, op := range ops {
+		if !op.pastBound {
+			op.pastBound = true
+			op.deadline = r.keptDeadline(first)
+		}
+		out = append(out, op)
+	}
+	return out
+}
+
+// keptDeadline is when a removal kept past the bound is dropped: the
+// later of the bound (first failure + cacheRetryLimit) and now, plus the
+// sessions' absolute lifetime (30 days without one) and the skew. By then
+// every session it could name has expired, wherever its lifetime began.
+func (r *SignalsReceiver) keptDeadline(first time.Time) time.Time {
 	lifetime := 30 * 24 * time.Hour
 	rp := r.cache
 	if rp == nil {
@@ -1114,15 +1134,11 @@ func (r *SignalsReceiver) pastTheBound(ops []cacheRevocation) []cacheRevocation 
 			lifetime = time.Duration(absolute * float64(time.Second))
 		}
 	}
-	out := make([]cacheRevocation, 0, len(ops))
-	for _, op := range ops {
-		if !op.pastBound {
-			op.pastBound = true
-			op.deadline = time.Now().Add(lifetime)
-		}
-		out = append(out, op)
+	from := time.Now()
+	if bound := first.Add(cacheRetryLimit); !first.IsZero() && bound.After(from) {
+		from = bound
 	}
-	return out
+	return from.Add(lifetime + time.Duration(revocationSkewSec)*time.Second)
 }
 
 // removeMarked deletes the captured sessions that still carry their

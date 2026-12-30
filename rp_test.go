@@ -394,7 +394,7 @@ func (s *providerStub) tokenFor(row map[string]string, jkt string) map[string]an
 	}
 	payload := map[string]any{
 		"iss": s.url, "sub": row["sub"], "aud": aud, "exp": exp, "iat": iat, "nonce": row["nonce"],
-		"email": row["email"], "name": "Demo User", "preferred_username": row["sub"], "sid": row["sid"],
+		"email": row["email"], "email_verified": true, "name": "Demo User", "preferred_username": row["sub"], "sid": row["sid"],
 		"at_hash": atHash,
 	}
 	if acr != "" {

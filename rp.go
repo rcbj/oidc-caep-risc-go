@@ -877,6 +877,19 @@ func (rp *RelyingParty) rememberCode(code string) error {
 	return nil
 }
 
+// verifiedEmail is the sign-in's address when its claims say the provider
+// verified it (email_verified true), else "": an address is filed and
+// matched only then, so an unverified one never names another person.
+func verifiedEmail(login *Login) string {
+	if login == nil || login.Email == "" {
+		return ""
+	}
+	if verified, _ := login.Claims["email_verified"].(bool); !verified {
+		return ""
+	}
+	return login.Email
+}
+
 func loginFrom(tokens tokenResponse, claims map[string]any) *Login {
 	login := &Login{
 		Subject:     sprint(claims["sub"]),
