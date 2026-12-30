@@ -242,11 +242,20 @@ func (c *sessionCache) remove(id string) error {
 	if err != nil {
 		return err
 	}
-	login, _, _ := c.loadSlot(slot)
+	// A sign-out never fails on a key problem: the slot is deleted without
+	// being decrypted. The session is read only to take it out of the
+	// index; when it cannot be read (a key provider that fails, a key this
+	// process does not hold, a damaged entry), or the index cannot be
+	// updated, the index entries are left to the backstop sweep and to the
+	// check every revocation makes before it removes anything.
+	login, _, readErr := c.loadSlot(slot)
 	if err := c.removeSlot(slot); err != nil {
 		return err
 	}
-	return c.indexDrop(login, slot)
+	if readErr == nil {
+		_ = c.indexDrop(login, slot)
+	}
+	return nil
 }
 
 func (c *sessionCache) removeSlot(slot string) error {

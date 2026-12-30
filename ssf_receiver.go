@@ -112,6 +112,7 @@ type SignalsReceiver struct {
 	pastBound       map[string]struct{}
 	pastOrder       []string
 	localRetries    []cacheRevocation
+	budgetLogged    bool
 	handlers        map[string][]func(SignalEvent)
 	inflight        *flight
 	stop            chan struct{}
@@ -1052,8 +1053,23 @@ func (r *SignalsReceiver) reapplyLocalRetries() {
 		}
 	}
 	r.mu.Lock()
+	rest := len(r.localRetries)
 	r.localRetries = append(append(untried, r.localRetries...), left...)
+	// The budget ran out with removals still waiting their turn: said
+	// once, until the list is next empty.
+	exhausted := len(untried) > 0 || rest > 0
+	tell := exhausted && !r.budgetLogged
+	if exhausted {
+		r.budgetLogged = true
+	}
+	if len(r.localRetries) == 0 {
+		r.budgetLogged = false
+	}
+	waiting := len(r.localRetries)
 	r.mu.Unlock()
+	if tell {
+		r.log.Warn(fmt.Sprintf("ssf: %d kept session cache removals are waiting; each poll retries at most %d of them or for %s", waiting, localRetryBatchSize, localRetryBudget))
+	}
 }
 
 // removeLocal removes a local session the event ends from the relying

@@ -1552,3 +1552,67 @@ func TestTokenCacheRetryBounds(t *testing.T) {
 		t.Fatal("a SET evicted from the map was taken again as new")
 	}
 }
+
+// With room for one SET waiting, a second failing SET pushes the first
+// out, and the first is then past the bound: refused, never given a fresh
+// window.
+func TestTokenCacheEvictedSETIsPastTheBound(t *testing.T) {
+	saved := maxCacheRetries
+	maxCacheRetries = 1
+	t.Cleanup(func() { maxCacheRetries = saved })
+	r := &SignalsReceiver{log: &errorLog{}}
+	ops := []cacheRevocation{{event: Event["accountDisabled"], subject: map[string]string{"person": "p"}, revoke: true}}
+	if _, later := r.cacheFailed("first", ops, fmt.Errorf("down")).(*retryableSET); !later {
+		t.Fatal("the first failure was not left for redelivery")
+	}
+	if _, later := r.cacheFailed("second", ops, fmt.Errorf("down")).(*retryableSET); !later {
+		t.Fatal("the second failure was not left for redelivery")
+	}
+	if _, later := r.cacheFailed("first", ops, fmt.Errorf("down")).(*retryableSET); later {
+		t.Fatal("a SET pushed out of the map was given a fresh window")
+	}
+}
+
+// The per-poll budget is said once while removals wait, not every poll.
+func TestTokenCacheRetryBudgetIsLoggedOnce(t *testing.T) {
+	savedBatch := localRetryBatchSize
+	localRetryBatchSize = 1
+	t.Cleanup(func() { localRetryBatchSize = savedBatch })
+	stub := startProvider(t)
+	rp := mustCreate(t, stub.config(nil))
+	store := &downStore{MemoryCacheStore: NewMemoryCacheStore(0)}
+	rp.SetCacheStore(store, staticKeys(t, map[string][]byte{"k": randomKey(t)}, "k", randomKey(t)))
+	store.down.Store(true)
+	warns := &captureLog{}
+	r := &SignalsReceiver{cache: rp, log: warns}
+	r.mu.Lock()
+	for i := 0; i < 3; i++ {
+		r.keepLocallyLocked([]cacheRevocation{{event: Event["accountDisabled"], subject: map[string]string{"person": fmt.Sprint("p", i)}, revoke: true}})
+	}
+	r.mu.Unlock()
+	for i := 0; i < 4; i++ {
+		r.reapplyLocalRetries()
+	}
+	if warns.count() != 1 {
+		t.Fatalf("the budget was logged %d times, want once", warns.count())
+	}
+}
+
+// An application's sign-out never fails on a key problem: the slot is
+// deleted without being decrypted.
+func TestTokenCacheSignOutNeverFailsOnAKeyProblem(t *testing.T) {
+	store := NewMemoryCacheStore(0)
+	flaky := &flakyKeys{StaticCacheKeyProvider: staticKeys(t, map[string][]byte{"k1": randomKey(t)}, "k1", randomKey(t))}
+	stub := startProvider(t)
+	rp := mustCreate(t, stub.config(nil))
+	rp.SetCacheStore(store, flaky)
+	signInAs(t, rp, "alice", "a1")
+	slot, _ := rp.sessionCache().slot("a1")
+	flaky.down.Store(true)
+	if err := rp.RemoveSession("a1"); err != nil {
+		t.Fatalf("a sign-out failed on a key problem: %v", err)
+	}
+	if data, _, _ := store.Get(slot); data != nil {
+		t.Fatal("the session was kept")
+	}
+}
