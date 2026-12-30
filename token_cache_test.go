@@ -1889,6 +1889,9 @@ func TestTokenCachePastTheBoundRemovesOnlyTheSameSignIn(t *testing.T) {
 	r := &SignalsReceiver{cache: rp, client: rp, log: log}
 	op := cacheRevocation{event: Event["accountDisabled"], localIDs: []string{"x1", "x2"}, notAfter: nowSec()}
 	left, err := r.apply(op)
+	if !left.listed {
+		t.Fatal("a removal of local sessions was not listed")
+	}
 	if err == nil || !errors.Is(err, errRevokeUnread) || len(left.captured) != 2 {
 		t.Fatalf("within the bound: %v, %d captured", err, len(left.captured))
 	}
@@ -1899,7 +1902,7 @@ func TestTokenCachePastTheBoundRemovesOnlyTheSameSignIn(t *testing.T) {
 	}
 	// x2 is signed in again meanwhile: a newer marker in the same slot.
 	put("x2", "gen-3")
-	past := withCaptured([]cacheRevocation{*left}, left.captured)[0]
+	past := r.pastTheBound([]cacheRevocation{*left})[0]
 	if rest, err := r.apply(past); err != nil {
 		t.Fatalf("past the bound: %v %+v", err, rest)
 	}
@@ -1932,5 +1935,69 @@ func TestTokenCacheSignInMarkerIsKept(t *testing.T) {
 	_ = cache.save("old", &Login{Subject: "bob", AccessToken: "b", LastUsedAt: nowSec()})
 	if old, _ := rp.Session("old"); old == nil || old.Generation == "" {
 		t.Fatal("an entry kept without a marker did not get one at its first read")
+	}
+}
+
+// Past the bound, a removal whose first failure could not read the
+// person's list stays pending until an attempt reads it; that listing is
+// the capture. An unreadable session not captured is a newer sign-in,
+// kept and not a failure. A kept removal is dropped at its deadline.
+func TestTokenCacheTheFirstReadableListingIsTheCapture(t *testing.T) {
+	store := NewMemoryCacheStore(0)
+	k1, k2, index := randomKey(t), randomKey(t), randomKey(t)
+	stub := startProvider(t)
+	rp := mustCreate(t, stub.config(nil))
+	rp.SetCacheStore(store, staticKeys(t, map[string][]byte{"k1": k1}, "k1", index))
+	here := rp.sessionCache()
+	ahead := newByteCache(store, staticKeys(t, map[string][]byte{"k1": k1, "k2": k2}, "k2", index))
+	put := func(id, gen string) {
+		login := &Login{Subject: "alice", AccessToken: id, Generation: gen, LastUsedAt: nowSec()}
+		slot, _ := ahead.slot(id)
+		_ = ahead.save(id, login)
+		_ = ahead.indexAdd(login, slot)
+	}
+	readable := func() {
+		slots, _, _, _ := ahead.indexSlots("sub\x00alice")
+		indexSlot, _ := here.codec.slot(indexNamespace, "sub\x00alice")
+		sealed, _ := here.codec.seal(indexNamespace, indexSlot, indexEntry{Slots: slots})
+		_ = store.Set(indexSlot, sealed)
+	}
+	put("x1", "gen-1")
+	log := &errorLog{}
+	r := &SignalsReceiver{cache: rp, client: rp, log: log}
+	op := r.pastTheBound([]cacheRevocation{{event: Event["accountDisabled"], subject: map[string]string{"person": "alice"}, revoke: true, notAfter: nowSec()}})[0]
+	left, err := r.apply(op)
+	if err == nil || left == nil || left.listed || len(left.captured) != 0 {
+		t.Fatalf("an unread list: %v %+v", err, left)
+	}
+	if got, _, _ := ahead.load("x1"); got == nil {
+		t.Fatal("a session was deleted before its list was read")
+	}
+	readable()
+	if rest, err := r.apply(*left); err != nil {
+		t.Fatalf("the first readable listing: %v %+v", err, rest)
+	}
+	if got, _, _ := ahead.load("x1"); got != nil {
+		t.Fatal("the session captured by the first readable listing was kept")
+	}
+	listedOp := *left
+	listedOp.listed, listedOp.captured = true, []unreadEntry{{slot: "gone", gen: "gen-1"}}
+	put("x3", "gen-3")
+	readable()
+	if rest, err := r.apply(listedOp); err != nil {
+		t.Fatalf("a session not captured failed the removal: %v %+v", err, rest)
+	}
+	if got, _, _ := ahead.load("x3"); got == nil {
+		t.Fatal("a newer sign-in was deleted")
+	}
+	lapsed := listedOp
+	lapsed.deadline = time.Now().Add(-time.Second)
+	r.localRetries = []cacheRevocation{lapsed}
+	r.reapplyLocalRetries()
+	r.mu.Lock()
+	n := len(r.localRetries)
+	r.mu.Unlock()
+	if n != 0 || len(log.errors) != 1 {
+		t.Fatalf("%d kept, %d logged; want the lapsed removal dropped and logged once", n, len(log.errors))
 	}
 }

@@ -714,7 +714,7 @@ func (c *sessionCache) revokeOwnersOf(sid string, notAfter float64) (int, error)
 	}
 	slots, _, _, err := c.indexSlots("sid\x00" + sid)
 	if err != nil {
-		return 0, err
+		return 0, &listError{err: err}
 	}
 	var problem error
 	var unread []unreadEntry
@@ -787,6 +787,24 @@ func (e *unreadError) Error() string {
 func (e *unreadError) Is(target error) bool { return target == errRevokeUnread }
 
 func (e *unreadError) Unwrap() error { return e.other }
+
+// listError is a removal that could not read the list of sessions filed
+// under the subject (the store failed, or the list is under a key this
+// process does not hold): it does not know which sessions there are.
+type listError struct {
+	err error
+}
+
+func (e *listError) Error() string { return e.err.Error() }
+
+func (e *listError) Unwrap() error { return e.err }
+
+// listed says whether a removal that answered err read every list it
+// looked at.
+func listed(err error) bool {
+	var unlisted *listError
+	return !errors.As(err, &unlisted)
+}
 
 // withUnread adds the sessions that could not be opened to problem.
 func withUnread(problem error, unread []unreadEntry) error {
@@ -888,7 +906,7 @@ func (c *sessionCache) indexRemove(input string, notAfter float64) (int, error) 
 	}
 	slots, _, _, err := c.indexSlots(input)
 	if err != nil {
-		return 0, err
+		return 0, &listError{err: err}
 	}
 	if len(slots) == 0 {
 		return 0, nil
